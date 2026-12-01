@@ -25,10 +25,17 @@ guest memory itself, for example:
   from the guest and sends it wherever it wants, instead of having Firecracker
   write a memory file first.
 
-Both start with access to guest memory from outside Firecracker. `SharedMemfd`
-is that first building block, and it is what this document describes. The APIs
-planned on top of it are in the
-[design discussion](https://github.com/firecracker-microvm/firecracker/discussions/6269).
+Such a tool needs three things from Firecracker, and this document describes
+each of them:
+
+- **Access to guest memory.** The `SharedMemfd` memory backend puts guest memory
+  in a file that the tool can read and write. Most of this document is about it.
+- **Knowing which pages to copy.** `PUT /snapshot/dirty-pages` and `Backend`
+  snapshots report the pages that changed. See
+  [Taking snapshots through the backend](#taking-snapshots-through-the-backend).
+- **For a migration, a destination that starts fast.** `PUT /snapshot/prepare`
+  does most of a restore before the snapshot exists. See
+  [Preparing a restore ahead of time](#preparing-a-restore-ahead-of-time).
 
 ## How it works
 
@@ -42,7 +49,7 @@ planned on top of it are in the
 
 |                      | At boot               | On restore                                         |
 | :------------------- | :-------------------- | :------------------------------------------------- |
-| Configured in        | `machine-config`      | `snapshot/load`                                    |
+| Configured in        | `machine-config`      | `snapshot/load` or `snapshot/prepare`              |
 | The backend receives | the memfd             | a userfaultfd and the memfd                        |
 | Memory is filled by  | the guest, as it runs | the backend, serving page faults from the snapshot |
 
@@ -98,26 +105,215 @@ The backend is chosen per microVM and is not recorded in the snapshot: a
 snapshot taken from a microVM with a memory backend restores with `File` or
 `Uffd`, and the other way around.
 
+### Preparing a restore ahead of time
+
+A restore has a part that does not depend on the snapshot: mapping guest memory,
+registering it with KVM, creating the vCPUs and connecting to the backend.
+`PUT /snapshot/prepare` does that part early, for example on the destination of
+a migration while the source is still running. `PUT /snapshot/load` then only
+has to apply the snapshot.
+
+Describe the microVM, prepare it, and load the snapshot once it exists:
+
+```
+PUT /machine-config   {"vcpu_count": 2, "mem_size_mib": 1024}
+PUT /snapshot/prepare {"mem_backend": {"backend_type": "SharedMemfd",
+                                       "backend_path": "/run/backend.sock"}}
+PUT /snapshot/load    {"snapshot_path": "/path/vmstate", "resume_vm": true}
+```
+
+- **Before preparing**, set the machine configuration to that of the microVM the
+  snapshot will come from, with `PUT /memory-hotplug` and `PUT /cpu-config` if
+  it uses them. None of it can change after the prepare, and a prepared microVM
+  cannot be booted.
+- **The prepare** takes the memory backend, of any type, and connects to it. A
+  `File` backend needs the memory file to exist at its full size already; its
+  content can still change until the load.
+- **The load** takes the snapshot and nothing else that a prepare decides: leave
+  out `mem_backend`, `track_dirty_pages` and `huge_pages`. A snapshot that does
+  not fit the prepared microVM (vCPU count, memory size and layout, page size,
+  KVM capabilities of the CPU template) is rejected with `400`. The prepared
+  microVM is still there, and another snapshot can be loaded.
+
 ### Reading the configuration back
 
 `GET /machine-config` and `GET /vm/config` report the backend in `mem_backend`:
 the one set in the machine configuration after a boot, and the one given to
-`PUT /snapshot/load` after a restore.
+`PUT /snapshot/load` or `PUT /snapshot/prepare` after a restore.
 
-The rest of this document is reference material for writing a backend.
+## Taking snapshots through the backend
+
+When Firecracker takes a snapshot, it writes guest memory to a file. A backend
+has guest memory already, in the memfd. It only needs to know which pages
+changed, to copy them from the memfd to wherever it keeps its own copy of guest
+memory: a file, another host.
+
+Two requests tell it:
+
+| Request                                              | The guest     | Firecracker                                                 |
+| :--------------------------------------------------- | :------------ | :---------------------------------------------------------- |
+| `PUT /snapshot/dirty-pages`                          | keeps running | reports the changed pages                                   |
+| `PUT /snapshot/create` with `snapshot_type: Backend` | is paused     | reports the changed pages and writes the microVM state file |
+
+Each response lists the pages that changed since the previous response,
+whichever of the two requests it answered. The first one lists everything that
+changed since the microVM booted or was restored. A backend that applies every
+response, in order, keeps its copy of guest memory up to date.
+
+Both requests need a `SharedMemfd` backend and fail with `400` without one.
+`Full` and `Diff` snapshots work as before, with or without a backend:
+Firecracker writes the memory file.
+
+### While the guest runs: `PUT /snapshot/dirty-pages`
+
+The body is `{}`. The microVM keeps running, so the guest can write a page again
+right after it was reported. The next response then reports it again.
+
+On its own, this request never gives a consistent copy. Its purpose is to copy
+most of guest memory ahead of time, so that little is left to copy while the
+guest is paused.
+
+### With the guest paused: a `Backend` snapshot
+
+```json
+{
+  "snapshot_type": "Backend",
+  "snapshot_path": "/path/vmstate",
+  "pause": true
+}
+```
+
+The microVM must be paused. `pause: true` pauses it as part of the request,
+which saves a request; it stays paused afterwards. There is no `mem_file_path`:
+Firecracker writes the microVM state to `snapshot_path`, and no memory.
+
+Once the backend has applied this response, its copy of guest memory and the
+microVM state file are a snapshot like any other, and restore with any memory
+backend. Do not resume the microVM before the backend is done: the guest would
+change pages that are still to be copied.
+
+### The response
+
+```json
+{
+  "memory": {
+    "total_size": 1048576,
+    "page_size": 4096,
+    "bitmap_encoding": "roaring",
+    "pages_to_copy": "OzAAAAEAAB8ACAAAAAEACQADACgAAAA6AAkAZAAAAIIAAQCdAAAAqgAKAA==",
+    "pages_to_discard": "OzAAAAEAAD8AAQDAAD8A"
+  }
+}
+```
+
+| Field              | Meaning                                                                                         |
+| :----------------- | :---------------------------------------------------------------------------------------------- |
+| `total_size`       | Size of guest memory in bytes: the size of the memfd, and of a memory file.                     |
+| `page_size`        | Size in bytes of the pages the two sets count in: the host page size, also with hugetlbfs.      |
+| `bitmap_encoding`  | How the two sets are encoded. Always `roaring`. Refuse anything else.                           |
+| `pages_to_copy`    | Pages the guest or Firecracker wrote. Their content is in the memfd.                            |
+| `pages_to_discard` | Pages the guest gave back (balloon, free page reporting, virtio-mem unplug). They read as zero. |
+
+A page is in one set, or in neither if it did not change. Page `i` is at offset
+`i * page_size`, in the memfd and in a memory file alike.
+
+Each set is a [Roaring bitmap](https://roaringbitmap.org) in the
+[portable format](https://github.com/RoaringBitmap/RoaringFormatSpec), encoded
+in base64. Libraries that read it exist for every mainstream language. In the
+example, `pages_to_copy` holds pages 0-1, 9-12, 40, 58-67, 100, 130-131, 157 and
+170-180, and `pages_to_discard` holds pages 192-255.
+
+A response is small: a few KiB for an idle guest, and never more than 86 KiB per
+GiB of guest memory.
+
+### Rules for the backend
+
+Firecracker cannot check what the backend does with a response. A backend that
+follows these rules ends up with the memory file Firecracker would have written.
+
+- **Apply every response, in the order received.** Copy the `pages_to_copy` from
+  the memfd into your copy, and zero the `pages_to_discard`. There is no hurry:
+  if a page changes again before you copy it, you copy the newer content, and a
+  later response names the page again.
+- **A response cannot be asked for twice.** If one is lost, your copy can no
+  longer be brought up to date. Take a `Full` snapshot and start again from its
+  memory file.
+- **Do not let Firecracker take `Full` or `Diff` snapshots in between.** They
+  consume the same record of changed pages, so the next response leaves out what
+  they wrote. After a `Full` snapshot, start again from its memory file.
+- **Zero the discarded pages** unless only a guest will ever read your copy. A
+  Linux guest zeroes a page it gave back before it uses it again, so it does not
+  see what your copy holds there. Anything else that reads the copy does.
+- **With hugetlbfs, do not treat a 2 MiB page as a unit.** The guest can give a
+  huge page back and then write part of it. The same response then has some of
+  its 4 KiB pages in `pages_to_discard` and others in `pages_to_copy`.
+
+## Workflows
+
+### A snapshot
+
+1. `PUT /snapshot/create` with `snapshot_type: Backend` and `pause: true`.
+1. Apply the response.
+1. Resume the microVM.
+
+The guest is paused for as long as the copy takes.
+
+### A snapshot with a short pause
+
+Copy most of memory while the guest runs (pre-copy):
+
+1. `PUT /snapshot/dirty-pages`, and apply the response.
+1. Repeat until a response is small enough, or for as long as you can afford.
+1. Finish with a `Backend` snapshot, as above. Only the pages that changed since
+   the last round are left to copy.
+
+Enable `track_dirty_pages` for this. Without it, every response lists all the
+pages the guest has in memory, and the rounds do not get smaller.
+
+### A migration
+
+The same as a snapshot with a short pause, with the copy of guest memory kept on
+the destination, where a [prepared](#preparing-a-restore-ahead-of-time) microVM
+waits for it. After the `Backend` snapshot and the last copy, load the microVM
+state there.
+
+The pause still depends on how much the guest writes during the last round. To
+remove that, resume on the destination before the last pages are copied
+(post-copy):
+
+1. Prepare the destination, and pre-copy into a memory file there. Do not
+   pre-copy into the destination's memfd: its backend has to get a page fault
+   for every page, to know which ones it still has to fetch.
+1. Take the `Backend` snapshot on the source. Send its response to the
+   destination's backend instead of applying it.
+1. Load the microVM state on the destination, and resume.
+1. The destination's backend serves page faults from its memory file, except for
+   the pages of that last response: it fetches the `pages_to_copy` from the
+   source's backend, and serves the `pages_to_discard` as zeros. In the
+   background, it fetches the pages the guest has not asked for yet.
+1. When nothing is left to fetch, shut the source down. Until then, keep it
+   paused and its memfd untouched.
 
 ## The handshake
+
+This section and the next are reference material for writing a backend.
 
 Firecracker describes guest memory to the backend in a single message. It is the
 message a page fault handler gets with `backend_type: Uffd`; only the attached
 file descriptors differ.
 
-The message is sent once guest memory is set up and before any vCPU runs: during
-`PUT /snapshot/load` on a restore, and as the last step of `InstanceStart` (or
-of starting with `--config-file`) on a boot. If Firecracker cannot connect to
-the backend, that request fails. A failed `InstanceStart` can be retried. If
-anything fails after the message was sent, Firecracker exits and the backend
-sees its connection close.
+The message is sent once guest memory is set up and before any vCPU runs:
+
+- on a boot, as the last step of `InstanceStart`, or of starting with
+  `--config-file`;
+- on a restore, during `PUT /snapshot/load`, or during `PUT /snapshot/prepare`
+  when there is one.
+
+If Firecracker cannot connect to the backend, that request fails. A failed
+`InstanceStart` can be retried. If anything fails after the message was sent,
+Firecracker exits and the backend sees its connection close. The one exception
+is a snapshot that does not fit a [prepared](#preparing-a-restore-ahead-of-time)
+microVM: the load is rejected, and the backend stays connected.
 
 ### The socket
 
@@ -180,9 +376,10 @@ sizes add up to the size of the memfd.
 | At boot with `machine-config.mem_backend`        | `[memfd]`       |
 | At boot without `machine-config.mem_backend`     | N/A, no socket  |
 
-The userfaultfd always comes first and the memfd always comes last. This order
-is part of the API. The backend knows how the microVM was started, so it should
-check that it received exactly the descriptors it expects.
+`PUT /snapshot/prepare` attaches what the load would have. The userfaultfd
+always comes first and the memfd always comes last. This order is part of the
+API. The backend knows how the microVM was started, so it should check that it
+received exactly the descriptors it expects.
 
 The userfaultfd is registered on every region in missing-page mode, with
 `remove` events enabled.
@@ -261,10 +458,15 @@ with `SharedMemfd`:
 
 The example handlers in
 [`src/firecracker/examples/uffd/`](../../src/firecracker/examples/uffd/) accept
-every row of the table above. They recognise the memfd as a regular file, which
-a userfaultfd is not. A handler started as `<handler> <socket path>`, without a
-memory file, is the backend of a boot. The example handlers only hold on to the
-memfd; they do nothing with it.
+every combination of [file descriptors](#the-file-descriptors). They recognise
+the memfd as a regular file, which a userfaultfd is not. A handler started as
+`<handler> <socket path>`, without a memory file, is the backend of a boot.
+
+By default the handlers only hold on to the memfd. Started with
+`--control-sock <path>`, they also take requests on that socket: to apply a
+response of the snapshot requests to a memory file, and to play either side of a
+post-copy migration. Calling the Firecracker API and passing the responses on is
+up to you.
 
 ## Limitations
 
@@ -281,7 +483,8 @@ memfd; they do nothing with it.
   dirty page tracking only sees writes made by the guest and by Firecracker. If
   the backend writes guest memory, take full snapshots, or leave
   `track_dirty_pages` disabled: diff snapshots then include every page present
-  in the memfd.
+  in the memfd. The same goes for `PUT /snapshot/dirty-pages` and `Backend`
+  snapshots.
 - **A full snapshot after a boot allocates all of guest memory.** Firecracker
   reads every page through its mapping of the memfd, and reading a page the
   memfd does not hold (one the guest never touched or gave back) allocates it.
@@ -300,6 +503,14 @@ memfd; they do nothing with it.
   a single descriptor may still get the memfd installed in its file descriptor
   table (it depends on the control message space its `recvmsg` provides).
   Receive both descriptors, and close the memfd if you do not use it.
+- **Without `track_dirty_pages`, the host must not swap.**
+  `PUT /snapshot/dirty-pages` and `Backend` snapshots then tell a page with
+  content from a hole by asking the kernel whether it is in memory, and a
+  swapped-out page looks like a hole. Diff snapshots have the same requirement.
+- **No `dirty-pages` or `Backend` snapshot after hot-plugging a passthrough or
+  vhost-user device**, until a `Full` snapshot is taken: such devices write
+  guest memory without Firecracker seeing it. Diff snapshots have the same
+  restriction.
 - **Not for Nitro Sandboxes.** A [Nitro Sandbox](../nitro-sandboxes/README.md)
   rejects `mem_backend` at `InstanceStart`: its guest memory is donated by the
   Nitro Enclaves driver.

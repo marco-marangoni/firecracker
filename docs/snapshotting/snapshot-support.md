@@ -221,6 +221,16 @@ block I/O that the kernel completes after the pause (drained by
 > Diff snapshot support is in developer preview. See
 > [this section](#developer-preview-status) for more info.
 
+> [!NOTE]
+>
+> When a [memory backend](shared-memfd.md) is attached to the microVM,
+> `PUT /snapshot/create` also accepts `snapshot_type: Backend`. Firecracker then
+> does not write guest memory (`mem_file_path` must be omitted): it writes the
+> microVM state file and answers `200 OK` with bitmaps of the pages of the
+> shared guest memory that make up a diff, for the backend to copy or zero.
+> `Full` and `Diff` snapshots are written by Firecracker as usual. Everything
+> below about diff snapshots applies to the memory file the backend produces.
+
 Now that the microVM is paused, you can create a snapshot, which can be either a
 `full`one or a `diff` one. Full snapshots always create a complete, resume-able
 snapshot of the current microVM state and memory. Diff snapshots save at least

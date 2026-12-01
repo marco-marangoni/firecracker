@@ -61,6 +61,48 @@ and this project adheres to
   configuration file, where guest memory is shared at boot and the handshake
   carries the memfd alone. See
   [docs/snapshotting/shared-memfd.md](docs/snapshotting/shared-memfd.md).
+- [#XXXX](https://github.com/firecracker-microvm/firecracker/pull/XXXX): Added a
+  snapshot workflow for the `SharedMemfd` memory backend, in developer preview,
+  split across two endpoints. `PUT /snapshot/dirty-pages` (with `{}` as its
+  body) is the pre-copy step: it answers `200 OK` with two sets of pages
+  classifying every page of the memory file, as base64-encoded Roaring bitmaps:
+  `pages_to_copy` (copy from the memfd) and `pages_to_discard` (discarded by the
+  guest, read as zero; the backend should zero them but may leave their previous
+  content with a well-behaved Linux guest), every other page being unchanged. It
+  consumes the dirty/discard tracking state, the microVM keeps running, and it
+  is rejected with `400` if no memory backend is attached.
+  `PUT /snapshot/create` with the new `snapshot_type: Backend` is the finalize
+  step: `mem_file_path` must be absent, Firecracker writes the microVM state to
+  `snapshot_path` and no guest memory, and answers `200 OK` with the same
+  `memory` object, ending the lineage. `Full` and `Diff` snapshots are unchanged
+  (they require `mem_file_path`, write the memory file and answer `204`),
+  backend attached or not. Firecracker guarantees that a page it reports dirty
+  is either in the memfd or zero (pages it marks dirty ahead of writing are
+  faulted in), so a backend needs no record of its own to produce a diff. With
+  dirty tracking on, the classification uses the dirty log and the discard
+  record only, not `mincore`, so swap does not affect it; pages released by the
+  balloon or virtio-mem are reported in `pages_to_discard` rather than copied as
+  zeros, for which Firecracker enables `KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2` where
+  the host has it (Linux 5.2+). Like `Diff` snapshots, both are refused after
+  hot-plugging a passthrough or vhost-user device until a `Full` snapshot is
+  taken. See [memory backend](docs/snapshotting/shared-memfd.md).
+- Added `PUT /snapshot/prepare`, which does the snapshot-independent part of a
+  `PUT /snapshot/load` ahead of it, from the machine configuration in place:
+  guest memory is set up (mapped from the memory file for `File`, which must
+  then exist at its full size) and registered with KVM, for `Uffd` and
+  `SharedMemfd` it is registered with a userfaultfd and the handshake with the
+  backend given in `mem_backend` is performed, and the VM and vCPUs are created.
+  The following `PUT /snapshot/load` names only the snapshot (`mem_backend`,
+  `track_dirty_pages` and `huge_pages` are fixed by the preparation), checks it
+  against the prepared microVM and rejects a mismatch with `400`. The machine
+  configuration cannot change once a microVM is prepared. A `PUT /snapshot/load`
+  without `mem_backend` or `mem_file_path` and without a prior prepare is now
+  rejected by the VMM rather than at parsing. The prepared microVM's vCPU
+  threads are started at prepare time as well; the load hands them their state,
+  and their seccomp filter is installed right after, before they first run.
+- Added `pause` to `PUT /snapshot/create`: when `true`, the microVM is paused
+  first, as `PATCH /vm` with `state: Paused` would, saving the round trip. It
+  stays paused afterwards.
 
 ### Changed
 
@@ -140,6 +182,18 @@ and this project adheres to
   snapshot now report the memory backend given to `PUT /snapshot/load` in the
   `mem_backend` field of the machine configuration, whatever its type (`File`
   for a restore with the deprecated `mem_file_path`).
+- [#XXXX](https://github.com/firecracker-microvm/firecracker/pull/XXXX): Memory
+  released by the balloon device (inflation, free page reporting) or by
+  virtio-mem unplug is now recorded, in a per-region discard bitmap with one bit
+  per backing page (per huge page on hugetlbfs), so that a subsequent diff
+  snapshot records the zeroed pages instead of leaving their previous content in
+  a merged memory file. Discards are recorded with or without
+  `track_dirty_pages`.
+- [#XXXX](https://github.com/firecracker-microvm/firecracker/pull/XXXX): The
+  example UFFD handlers in `src/firecracker/examples/uffd/` can serve a control
+  socket (`handler <socket> [mem_file] [--control-sock <path>]`), on which they
+  act as an example memory backend: they copy the pages a `SnapshotMemory`
+  layout names out of the guest memory memfd, and serve post-copy restores.
 
 ### Deprecated
 
