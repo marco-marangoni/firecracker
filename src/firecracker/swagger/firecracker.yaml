@@ -982,10 +982,15 @@ paths:
 
   /snapshot/create:
     put:
-      summary: Creates a full or diff snapshot. Post-boot only.
+      summary: Creates a full, diff, or backend snapshot. Post-boot only.
       description:
-        Creates a snapshot of the microVM state. The microVM should be
-        in the `Paused` state.
+        Creates a snapshot of the microVM state. The microVM should be in the
+        `Paused` state. For `Full` and `Diff`, guest memory is written to
+        `mem_file_path` and the response is 204. For `Backend` (only with a
+        memory backend attached), `mem_file_path` must be absent, no guest memory
+        is written, and the response is 200 with a `SnapshotMemory` body telling
+        the backend which pages of the shared memfd make up the snapshot; it
+        finalizes the pre-copy workflow begun with `PUT /snapshot/dirty-pages`.
       operationId: createSnapshot
       parameters:
         - name: body
@@ -995,10 +1000,41 @@ paths:
           schema:
             $ref: "#/definitions/SnapshotCreateParams"
       responses:
+        200:
+          description: Snapshot created; pages of the layout (Backend snapshot)
+          schema:
+            $ref: "#/definitions/SnapshotMemory"
         204:
           description: Snapshot created
         400:
           description: Snapshot cannot be created due to bad input
+          schema:
+            $ref: "#/definitions/Error"
+        default:
+          description: Internal server error
+          schema:
+            $ref: "#/definitions/Error"
+
+  /snapshot/dirty-pages:
+    put:
+      summary: Reports and resets the guest memory dirtied since the last snapshot. Post-boot only.
+      description:
+        Returns the memory layout of the guest-memory pages written since the
+        last snapshot or the last call to this endpoint, and consumes the
+        dirty/discard tracking state, so that a memory backend can copy the
+        changed pages while the microVM runs (pre-copy). Only allowed when a
+        memory backend is attached. The microVM keeps running; the set is not
+        atomic with respect to concurrent guest writes. The final, consistent
+        snapshot is produced by `PUT /snapshot/create` with `snapshot_type`
+        `Backend`.
+      operationId: getDirtyPages
+      responses:
+        200:
+          description: The memory layout of the changed pages
+          schema:
+            $ref: "#/definitions/SnapshotMemory"
+        400:
+          description: No memory backend attached, or bad input
           schema:
             $ref: "#/definitions/Error"
         default:
@@ -1012,7 +1048,9 @@ paths:
       description:
         Loads the microVM state from a snapshot.
         Only accepted on a fresh Firecracker process (before configuring
-        any resource other than the Logger and Metrics).
+        any resource other than the Logger and Metrics), or after
+        `PUT /snapshot/prepare`, in which case `mem_backend`,
+        `track_dirty_pages` and `huge_pages` must be left out.
       operationId: loadSnapshot
       parameters:
         - name: body
@@ -1026,6 +1064,43 @@ paths:
           description: Snapshot loaded
         400:
           description: Snapshot cannot be loaded due to bad input
+          schema:
+            $ref: "#/definitions/Error"
+        default:
+          description: Internal server error
+          schema:
+            $ref: "#/definitions/Error"
+
+  /snapshot/prepare:
+    put:
+      summary: Sets up guest memory and the KVM VM for a coming snapshot load. Pre-boot only.
+      description:
+        Does the part of `PUT /snapshot/load` that does not depend on the
+        snapshot, ahead of it, from the machine configuration (`vcpu_count`,
+        `mem_size_mib`, `huge_pages`, `track_dirty_pages`, `cpu_template`)
+        and the memory hotplug configuration in place. Guest memory is set up
+        and registered with KVM, and the vCPUs are created. With a `Uffd` or
+        `SharedMemfd` backend, memory is registered with a userfaultfd, which
+        is handed to the backend (with the memfd, for `SharedMemfd`). With
+        `File`, the memory file is mapped; it must already exist at its full
+        size, and its content may be written until the load. The following
+        `PUT /snapshot/load` checks that the snapshot matches the prepared
+        microVM and applies its state. Only accepted once, before any
+        boot-specific resource is configured; the machine configuration cannot
+        change afterwards.
+      operationId: prepareSnapshotLoad
+      parameters:
+        - name: body
+          in: body
+          description: The memory backend to hand guest memory to.
+          required: true
+          schema:
+            $ref: "#/definitions/SnapshotPrepareParams"
+      responses:
+        204:
+          description: MicroVM prepared
+        400:
+          description: The microVM cannot be prepared due to bad input
           schema:
             $ref: "#/definitions/Error"
         default:
@@ -1901,6 +1976,81 @@ definitions:
           payload and either, at boot, only the memfd backing guest memory or,
           on snapshot restore, the UFFD followed by the memfd
 
+  SnapshotMemory:
+    type: object
+    description: >-
+      Which pages of the shared guest memory a diff snapshot consists of, and where their
+      content is. Pages in `pages_to_copy` are copied from the memfd into the memory
+      file at the same offset; pages in `pages_to_discard` were discarded by the guest and now
+      read as zero (the backend should zero them in the memory file, but may leave their previous
+      content — see the field description); every other page is unchanged and not part of the
+      diff. The memory file is `total_size` bytes long. Both sets are Roaring bitmaps of page
+      indices in the portable serialization format, base64-encoded: an idle guest, a released
+      balloon and an unplugged virtio-mem region of any size cost a few bytes each, a dense dirty
+      set at most 8 KiB per 65536 pages, and membership of any page can be tested in constant
+      time.
+    required:
+      - memory
+    properties:
+      snapshot_type:
+        type: string
+        enum:
+          - Full
+          - Diff
+          - Backend
+        description: Present in `PUT /snapshot/create` responses only, where it is always `Backend`.
+      memory:
+        type: object
+        required:
+          - total_size
+          - page_size
+          - bitmap_encoding
+          - pages_to_copy
+          - pages_to_discard
+        properties:
+          total_size:
+            type: integer
+            format: int64
+            description: >-
+              Size of a full guest memory file, in bytes, including the virtio-mem hotplug
+              region whether plugged or not.
+          page_size:
+            type: integer
+            format: int64
+            description: Granularity of both bitmaps, in bytes (the host page size).
+          bitmap_encoding:
+            type: string
+            enum:
+              - roaring
+            description: >-
+              How the bitmaps are serialized before base64. `roaring` is the Roaring bitmap
+              portable serialization format (https://github.com/RoaringBitmap/RoaringFormatSpec),
+              as produced by every Roaring library. Reject any other value: the field exists so
+              that a backend fails cleanly if a future Firecracker changes the binary format.
+          pages_to_copy:
+            type: string
+            format: byte
+            description: >-
+              Standard base64 (RFC 4648, padded) of a Roaring bitmap whose members are page
+              indices: page i is the `page_size` bytes at file offset i * page_size. A member
+              page's content is in the memfd and must be copied. These are the pages written
+              since the dirty tracking state was last consumed that are resident in Firecracker's
+              mapping.
+          pages_to_discard:
+            type: string
+            format: byte
+            description: >-
+              Same encoding. A member page was discarded by the guest since the dirty state was
+              last consumed and is not resident any more (released by the balloon or free page
+              reporting, or part of an unplugged virtio-mem slot). It now reads as zero to the
+              guest. The backend is recommended to zero these pages in the memory file so the file
+              matches guest memory exactly; it may instead leave their previous content, which is
+              safe with a well-behaved Linux guest because the guest discarded the pages and will
+              re-initialize (zero) them before reading on the next allocation. Do not leave old
+              content if the memory file is consumed by anything that reads these bytes directly
+              (`rebase-snap`, a diff merge, a byte-for-byte comparison). Disjoint from
+              `pages_to_copy`.
+
   Metrics:
     type: object
     description:
@@ -2059,12 +2209,13 @@ definitions:
   SnapshotCreateParams:
     type: object
     required:
-      - mem_file_path
       - snapshot_path
     properties:
       mem_file_path:
         type: string
-        description: Path to the file that will contain the guest memory.
+        description:
+          Path to the file that will contain the guest memory. Required for
+          `Full` and `Diff`; must be absent for `Backend`.
       snapshot_path:
         type: string
         description: Path to the file that will contain the microVM state.
@@ -2073,9 +2224,11 @@ definitions:
         enum:
           - Full
           - Diff
+          - Backend
         description:
-          Type of snapshot to create. It is optional and by default, a full
-          snapshot is created.
+          Type of snapshot to create. Optional; by default a full snapshot is
+          created. `Backend` requires a memory backend attached and returns the
+          memory layout instead of writing a memory file.
       sync_snapshot_files:
         type: boolean
         default: true
@@ -2088,6 +2241,13 @@ definitions:
           in the host page cache, so same-host reads still see the full
           contents. Block device backing files are always fsync'd regardless of
           this setting.
+      pause:
+        type: boolean
+        default: false
+        description:
+          "Pause the microVM first, as `PATCH /vm` with `state: Paused` would,
+          saving a round trip. The microVM stays paused afterwards. No effect
+          if it is paused already."
 
   NetworkOverride:
     type: object
@@ -2160,7 +2320,9 @@ definitions:
     type: object
     description:
       Defines the configuration used for handling snapshot resume. Exactly one of
-      the two `mem_*` fields must be present in the body of the request.
+      the two `mem_*` fields must be present in the body of the request, unless
+      the microVM was prepared with `PUT /snapshot/prepare`, which fixed the
+      memory backend, `track_dirty_pages` and `huge_pages`.
     required:
       - snapshot_path
     properties:
@@ -2183,7 +2345,8 @@ definitions:
         description:
           Configuration for the backend that handles memory load. If this field
           is specified, `mem_file_path` is forbidden. Either `mem_backend` or
-          `mem_file_path` must be present at a time.
+          `mem_file_path` must be present at a time, except after
+          `PUT /snapshot/prepare`.
       snapshot_path:
         type: string
         description: Path to the file that contains the microVM state to be loaded.
@@ -2238,6 +2401,19 @@ definitions:
           `Uffd` or `SharedMemfd` memory backend. With either of them, the
           effectiveness of transparent huge pages may be limited.
 
+  SnapshotPrepareParams:
+    type: object
+    description:
+      Defines what `PUT /snapshot/prepare` hands guest memory to. Everything
+      else comes from the machine configuration.
+    required:
+      - mem_backend
+    properties:
+      mem_backend:
+        $ref: "#/definitions/MemoryBackend"
+        description:
+          The memory backend of the coming `PUT /snapshot/load`. With `File`,
+          the memory file must exist at its full size when preparing.
 
   TokenBucket:
     type: object

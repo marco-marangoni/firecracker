@@ -155,7 +155,7 @@ impl ApiServer {
                     &METRICS.latencies_us.full_create_snapshot,
                     "create full snapshot",
                 )),
-                SnapshotType::Diff => Some((
+                SnapshotType::Diff | SnapshotType::Backend => Some((
                     &METRICS.latencies_us.diff_create_snapshot,
                     "create diff snapshot",
                 )),
@@ -276,8 +276,9 @@ mod tests {
             Box::new(VmmAction::CreateSnapshot(CreateSnapshotParams {
                 snapshot_type: SnapshotType::Diff,
                 snapshot_path: PathBuf::new(),
-                mem_file_path: PathBuf::new(),
+                mem_file_path: Some(PathBuf::new()),
                 sync_snapshot_files: true,
+                pause: false,
             })),
             start_time_us,
         );
@@ -290,8 +291,9 @@ mod tests {
             Box::new(VmmAction::CreateSnapshot(CreateSnapshotParams {
                 snapshot_type: SnapshotType::Diff,
                 snapshot_path: PathBuf::new(),
-                mem_file_path: PathBuf::new(),
+                mem_file_path: Some(PathBuf::new()),
                 sync_snapshot_files: true,
+                pause: false,
             })),
             start_time_us,
         );

@@ -33,13 +33,13 @@ use crate::nitro_enclave::enclave_vm::EnclaveVm;
 use crate::pci::PciSBDF;
 use crate::pci::msix::MsixTableEntry;
 use crate::persist::CreateSnapshotError;
-use crate::vmm_config::snapshot::SnapshotType;
+use crate::vmm_config::snapshot::{SnapshotMemoryLayout, SnapshotType};
 use crate::vstate::bus::Bus;
 use crate::vstate::interrupts::{InterruptError, MsixVector, MsixVectorGroup};
 use crate::vstate::kvm::Kvm;
 use crate::vstate::memory::{
     GuestMemoryExtension, GuestMemoryMmap, GuestMemoryRegion, GuestMemoryState, GuestRegionMmap,
-    GuestRegionMmapExt, MemoryError,
+    GuestRegionMmapExt, KvmDirtyLog, MemoryError,
 };
 use crate::vstate::resources::ResourceAllocator;
 use crate::vstate::vcpu::{StartThreadedError, VcpuError, VcpuHandle};
@@ -97,6 +97,11 @@ pub struct VmCommon {
     pub vcpus_handles: Mutex<Vec<VcpuHandle>>,
     /// Event fd written to by vCPUs on exit.
     pub vcpus_exit_evt: EventFd,
+    /// KVM's dirty log with manual protection (`KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2`): reading it
+    /// no longer clears it, [`KvmVm::take_dirty_bitmap`] clears what it read right after, and a
+    /// discard clears the pages it punches beforehand so that they are reported zero. `None` if
+    /// the host lacks the capability, in which case reads clear and discards leave the marks.
+    pub dirty_log: Option<Arc<KvmDirtyLog>>,
     /// Test-only countdown that forces the Nth-next `set_user_memory_region` call to fail, used
     /// to exercise partial-failure handling. 0 means never fail.
     #[cfg(test)]
@@ -114,6 +119,8 @@ pub enum VmError {
     CreateVm(kvm_ioctls::Error),
     /// Failed to get KVM's dirty log: {0}
     GetDirtyLog(kvm_ioctls::Error),
+    /// Failed to clear KVM's dirty log: {0}
+    ClearDirtyLog(std::io::Error),
     /// {0}
     Arch(#[from] KvmVmError),
     /// Error during eventfd operations: {0}
@@ -210,6 +217,8 @@ impl KvmVm {
 
         let vcpus_exit_evt = EventFd::new(libc::EFD_NONBLOCK).map_err(VmError::EventFd)?;
 
+        let dirty_log = Self::enable_manual_dirty_log(&fd);
+
         Ok(VmCommon {
             fd,
             max_memslots: kvm.max_nr_memslots(),
@@ -222,9 +231,39 @@ impl KvmVm {
             uffd: None,
             vcpus_handles: Mutex::new(Vec::new()),
             vcpus_exit_evt,
+            dirty_log,
             #[cfg(test)]
             fail_set_user_memory_region_in: AtomicU32::new(0),
         })
+    }
+
+    /// Enables `KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2` on `fd` if the host has it (5.2+) and returns
+    /// the handle to clear ranges of the log with. `None` if it has not or enabling failed:
+    /// the dirty log then works as before (reads clear), and discards do not clear their pages.
+    fn enable_manual_dirty_log(fd: &VmFd) -> Option<Arc<KvmDirtyLog>> {
+        if fd.check_extension_raw(u64::from(kvm_bindings::KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2)) <= 0 {
+            info!("KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2 is not available; discards keep dirty marks");
+            return None;
+        }
+        // The handle first: once the capability is on, reads no longer clear, so nothing may
+        // fail after enabling it.
+        let dirty_log = match KvmDirtyLog::new(fd) {
+            Ok(dirty_log) => dirty_log,
+            Err(err) => {
+                info!("Cannot duplicate the VM fd for KVM_CLEAR_DIRTY_LOG: {err}");
+                return None;
+            }
+        };
+        let mut cap = kvm_bindings::kvm_enable_cap {
+            cap: kvm_bindings::KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2,
+            ..Default::default()
+        };
+        cap.args[0] = KvmDirtyLog::ENABLE;
+        if let Err(err) = fd.enable_cap(&cap) {
+            info!("Failed to enable KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2: {err}");
+            return None;
+        }
+        Some(Arc::new(dirty_log))
     }
 
     /// Creates the specified number of [`Vcpu`]s.
@@ -275,15 +314,39 @@ impl KvmVm {
         self.common.uffd = uffd;
     }
 
+    /// The userfaultfd guest memory is registered with, if a backend serves it.
+    pub fn uffd(&self) -> Option<&Uffd> {
+        self.common.uffd.as_ref()
+    }
+
     /// Starts the microVM vCPUs.
     ///
     /// Sets the terminal to raw/non-blocking mode, then spawns a thread per vCPU
     /// and stores the resulting handles. The barrier is used to synchronize TLS
     /// initialization across all vCPU threads before returning.
     pub fn start_vcpus(
-        self: &Arc<Self>,
+        &self,
+        vcpus: Vec<Vcpu>,
+        vcpu_seccomp_filter: Arc<crate::seccomp::BpfProgram>,
+    ) -> Result<(), StartVcpusError> {
+        self.start_vcpus_filtered(vcpus, vcpu_seccomp_filter, false)
+    }
+
+    /// [`Self::start_vcpus`] for vCPUs that will receive their state on their threads: the
+    /// seccomp filter is installed after that (see [`Vcpu::start_threaded`]).
+    pub fn start_vcpus_deferred_seccomp(
+        &self,
+        vcpus: Vec<Vcpu>,
+        vcpu_seccomp_filter: Arc<crate::seccomp::BpfProgram>,
+    ) -> Result<(), StartVcpusError> {
+        self.start_vcpus_filtered(vcpus, vcpu_seccomp_filter, true)
+    }
+
+    fn start_vcpus_filtered(
+        &self,
         mut vcpus: Vec<Vcpu>,
         vcpu_seccomp_filter: Arc<crate::seccomp::BpfProgram>,
+        defer_seccomp: bool,
     ) -> Result<(), StartVcpusError> {
         let vcpu_count = vcpus.len();
         let barrier = Arc::new(Barrier::new(vcpu_count + 1));
@@ -307,6 +370,7 @@ impl KvmVm {
                 self,
                 vcpu_seccomp_filter.clone(),
                 barrier.clone(),
+                defer_seccomp,
             )?);
         }
         drop(handles);
@@ -490,6 +554,9 @@ impl KvmVm {
     }
 
     fn register_memory_region(&mut self, region: Arc<GuestRegionMmapExt>) -> Result<(), VmError> {
+        if let Some(dirty_log) = &self.common.dirty_log {
+            let _ = region.kvm_dirty_log.set(Arc::clone(dirty_log));
+        }
         let new_guest_memory = self
             .common
             .guest_memory
@@ -615,14 +682,28 @@ impl KvmVm {
     /// Takes the pages dirtied since the last take, one bitmap per region, clearing Firecracker's
     /// bitmap and KVM's log. Guest memory must track dirty pages.
     ///
+    /// With manual dirty log protection, reading KVM's log does not clear it: exactly what was
+    /// read is cleared right after, before the pages are copied. A write landing in between is
+    /// either in the mask (re-protected now, and its content is what gets copied) or not (it
+    /// stays logged for the next take).
+    ///
     /// If reading KVM's log fails, the pages taken so far are marked dirty again.
     pub fn take_dirty_bitmap(&self) -> Result<DirtyBitmap, VmError> {
         let guest_memory = self.guest_memory();
         let mut dirty_bitmap = guest_memory.take_dirty();
         let merged = guest_memory.merge_slot_kvm_dirty_logs(&mut dirty_bitmap, |mem_slot| {
-            self.fd()
+            let log = self
+                .fd()
                 .get_dirty_log(mem_slot.slot, mem_slot.slice.len())
-                .map_err(VmError::GetDirtyLog)
+                .map_err(VmError::GetDirtyLog)?;
+            if let Some(dirty_log) = &self.common.dirty_log {
+                let pages = u32::try_from(mem_slot.slice.len() / host_page_size())
+                    .expect("slot larger than 16 TiB");
+                dirty_log
+                    .clear(mem_slot.slot, 0, pages, &log)
+                    .map_err(VmError::ClearDirtyLog)?;
+            }
+            Ok(log)
         });
         if let Err(err) = merged {
             guest_memory.store_dirty_bitmap(&dirty_bitmap);
@@ -660,6 +741,27 @@ impl KvmVm {
                 Ok(bitmap)
             })
             .collect()
+    }
+
+    /// Describes, for a memory backend, which pages of the guest memory file a diff snapshot
+    /// consists of and where their content is, without writing anything. This is the memory
+    /// backend counterpart of [`Self::snapshot_memory_to_path`] with [`SnapshotType::Diff`] and
+    /// consumes the dirty tracking state in the same way: the dirty pages and the discard record
+    /// are taken, and the dirty pages are marked dirty again on failure. See
+    /// [`SnapshotMemoryLayout`].
+    pub(crate) fn snapshot_memory_layout(
+        &self,
+    ) -> Result<SnapshotMemoryLayout, CreateSnapshotError> {
+        let guest_memory = self.guest_memory();
+        let dirty_bitmap = if self.tracks_dirty_pages() {
+            self.take_dirty_bitmap()?
+        } else {
+            self.resident_pages()?
+        };
+        guest_memory
+            .snapshot_layout(&dirty_bitmap)
+            .map_err(CreateSnapshotError::Memory)
+            .inspect_err(|_| guest_memory.store_dirty_bitmap(&dirty_bitmap))
     }
 
     /// Takes a snapshot of the virtual machine running inside the given [`Vmm`] and saves it to
@@ -727,17 +829,30 @@ impl KvmVm {
     ) -> Result<(), CreateSnapshotError> {
         use self::CreateSnapshotError::{Memory, MemoryBackingFile};
 
+        // `Backend` never writes a memory file: `create_snapshot` routes it to
+        // `snapshot_memory_layout` instead. Reaching here would be a bug.
+        if snapshot_type == SnapshotType::Backend {
+            return Err(CreateSnapshotError::MicrovmState(
+                crate::persist::MicrovmStateError::NotAllowed(
+                    "a Backend snapshot does not write a memory file".into(),
+                ),
+            ));
+        }
+
         let guest_memory = self.guest_memory();
         let dirty_bitmap = match (snapshot_type, self.tracks_dirty_pages()) {
             (_, true) => self.take_dirty_bitmap()?,
             (SnapshotType::Diff, false) => self.resident_pages()?,
-            (SnapshotType::Full, false) => DirtyBitmap::new(),
+            (SnapshotType::Full | SnapshotType::Backend, false) => DirtyBitmap::new(),
         };
         let put_back = |_: &CreateSnapshotError| guest_memory.store_dirty_bitmap(&dirty_bitmap);
 
         match snapshot_type {
-            SnapshotType::Diff => guest_memory.dump_dirty(file, &dirty_bitmap),
-            SnapshotType::Full => guest_memory.dump(file),
+            // Discarded pages read as zero and must be in the diff like any other change.
+            SnapshotType::Diff => {
+                guest_memory.dump_dirty(file, &guest_memory.with_discards(&dirty_bitmap))
+            }
+            SnapshotType::Full | SnapshotType::Backend => guest_memory.dump(file),
         }
         .map_err(Memory)
         .inspect_err(put_back)?;
@@ -749,6 +864,10 @@ impl KvmVm {
                 .map_err(|err| MemoryBackingFile("sync_all", err))
                 .inspect_err(put_back)?;
         }
+        // The file now holds every page this snapshot covers, discarded ones included: a Diff
+        // wrote them, a Full wrote everything. Keeping the record past a Full would report as
+        // zero a page that was discarded, rewritten and then written to the Full.
+        guest_memory.clear_discard_records();
         Ok(())
     }
 
@@ -1086,6 +1205,35 @@ pub(crate) mod tests {
             assert_eq!(byte, [2], "{snapshot_type:?}");
             file.rewind().unwrap();
         }
+    }
+
+    #[test]
+    fn test_full_snapshot_consumes_discards() {
+        use vmm_sys_util::tempfile::TempFile;
+
+        use crate::vstate::memory::Bytes;
+
+        let page_size = host_page_size();
+        let mut vm = setup_vm();
+        let regions = anonymous(
+            &[(GuestAddress(0), 4 * page_size)],
+            true,
+            HugePageConfig::None,
+        );
+        vm.register_dram_memory_regions(regions.unwrap()).unwrap();
+        let addr = GuestAddress(page_size as u64);
+
+        // A page is discarded, then written again, and a Full snapshot takes the write.
+        vm.guest_memory().discard_range(addr, page_size).unwrap();
+        vm.guest_memory().write_obj(1u8, addr).unwrap();
+        let mut file = TempFile::new().unwrap().into_file();
+        vm.snapshot_memory_to_file(&mut file, SnapshotType::Full, false)
+            .unwrap();
+
+        // The page did not change since: a layout must not report it, least of all as zero.
+        let layout = vm.snapshot_memory_layout().unwrap();
+        assert!(layout.pages_to_copy.is_empty());
+        assert!(layout.pages_to_discard.is_empty());
     }
 
     #[test]

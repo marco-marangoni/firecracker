@@ -4,6 +4,7 @@
 //! Enables pre-boot setup, instantiation and booting of a Firecracker VMM.
 
 use std::fmt::Debug;
+use std::fs::File;
 use std::io;
 use std::os::unix::io::AsRawFd;
 #[cfg(feature = "gdb")]
@@ -11,13 +12,14 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
 use event_manager::SubscriberOps;
+#[cfg(target_arch = "x86_64")]
+use kvm_ioctls::VcpuFd;
 use linux_loader::cmdline::Cmdline as LoaderKernelCmdline;
 use userfaultfd::Uffd;
 use utils::time::TimestampUs;
 use vm_allocator::AllocPolicy;
 use vm_memory::{GuestAddress, GuestMemoryBackend};
 
-#[cfg(target_arch = "aarch64")]
 use crate::Vcpu;
 use crate::arch::{ConfigurationError, configure_system_for_boot, load_kernel};
 #[cfg(target_arch = "aarch64")]
@@ -45,11 +47,11 @@ use crate::logger::debug;
 #[cfg(target_arch = "aarch64")]
 use crate::logger::warn;
 use crate::mem_backend::Handshake;
-use crate::persist::{MicrovmState, MicrovmStateError};
+use crate::persist::{self, MicrovmState, MicrovmStateError};
 use crate::resources::{ResourcesError, VmResources};
 use crate::seccomp::BpfThreadMap;
 use crate::snapshot::Persist;
-use crate::utils::{u32_mib_to_bytes, u64_to_usize};
+use crate::utils::{mib_to_bytes, u32_mib_to_bytes, u64_to_usize};
 use crate::vmm_config::boot_source::{
     DEFAULT_KERNEL_CMDLINE, append_root_device_cmdline, build_cmdline,
 };
@@ -57,11 +59,13 @@ use crate::vmm_config::device_passthrough::DevicePassthroughConfig;
 use crate::vmm_config::instance_info::{InstanceInfo, VmState};
 use crate::vmm_config::machine_config::{MachineConfig, MachineConfigError};
 use crate::vmm_config::memory_hotplug::MemoryHotplugConfig;
-use crate::vmm_config::snapshot::MemBackendType;
+use crate::vmm_config::snapshot::{MemBackendConfig, MemBackendType};
 use crate::vstate::kvm::{Kvm, KvmError};
-use crate::vstate::memory::GuestRegionMmap;
+use crate::vstate::memory::{GuestRegionMmap, MemfdBacking};
 #[cfg(target_arch = "aarch64")]
 use crate::vstate::resources::ResourceAllocator;
+#[cfg(target_arch = "x86_64")]
+use crate::vstate::vcpu::KvmVcpu;
 use crate::vstate::vcpu::VcpuError;
 use crate::vstate::vm::{KvmVm, MAX_SUPPORTED_KVM_VCPUS, Vm, VmError};
 use crate::{EventManager, Vmm, VmmError};
@@ -116,6 +120,12 @@ pub enum StartMicrovmError {
     LoadCommandline(linux_loader::loader::Error),
     /// Cannot hand guest memory to the memory backend: {0}
     MemBackend(crate::mem_backend::HandshakeError),
+    /// Cannot register guest memory with a userfaultfd: {0}
+    Uffd(persist::GuestMemoryFromUffdError),
+    /// Cannot open the memory file: {0}
+    MemoryFile(io::Error),
+    /// The memory file is {0} bytes; the configured guest memory needs {1}
+    MemoryFileSize(u64, u64),
     /// Cannot start microvm without kernel configuration.
     MissingKernelConfig,
     /// Cannot start microvm without guest mem_size config.
@@ -146,6 +156,8 @@ pub enum StartMicrovmError {
     VcpuFdCloneError(#[from] crate::vstate::vcpu::CopyKvmFdError),
     /// Error with the KvmVm object: {0}
     KvmVm(#[from] VmError),
+    /// Cannot start the vCPU threads: {0}
+    StartVcpus(#[from] crate::StartVcpusError),
 }
 
 /// It's convenient to automatically convert `linux_loader::cmdline::Error`s
@@ -167,6 +179,198 @@ fn kvm_vcpu_count(machine_config: &MachineConfig) -> Result<u8, StartMicrovmErro
     }
     Ok(u8::try_from(machine_config.vcpu_count)
         .expect("vcpu_count validated <= MAX_SUPPORTED_KVM_VCPUS"))
+}
+
+/// A KVM VM with guest memory registered, and the UFFD set up when a backend serves memory:
+/// everything a snapshot load needs that does not depend on the snapshot. Built by
+/// `PUT /snapshot/prepare` ahead of the load ([`prepare_vm`]), or by the load itself
+/// ([`prepare_vm_from_snapshot`]).
+#[derive(Debug)]
+pub struct PreparedVm {
+    /// The VM, with every memory region registered and the userfaultfd, if any, set.
+    pub vm: KvmVmGuard,
+    /// Whether the vCPUs exist and run on their threads already, paused and waiting for their
+    /// state through `vm.vcpus_handles()` (`snapshot/prepare`). Otherwise the load creates them.
+    pub vcpus_started: bool,
+    /// The memory backend guest memory was set up for.
+    pub mem_backend: MemBackendConfig,
+}
+
+/// A [`KvmVm`] that is not a [`Vmm`]'s yet: dropping it (a failed load, a prepared VM never
+/// loaded) shuts its vCPU threads down first, which [`Vmm`]'s own `Drop` does later on.
+#[derive(Debug)]
+pub struct KvmVmGuard(Option<Arc<KvmVm>>);
+
+impl KvmVmGuard {
+    fn new(vm: KvmVm) -> Self {
+        Self(Some(Arc::new(vm)))
+    }
+
+    /// The VM, shared.
+    pub fn arc(&self) -> &Arc<KvmVm> {
+        self.0.as_ref().expect("taken once")
+    }
+
+    /// Hands the VM over to a [`Vmm`], which shuts the vCPU threads down from now on.
+    fn into_inner(mut self) -> Arc<KvmVm> {
+        self.0.take().expect("taken once")
+    }
+}
+
+impl std::ops::Deref for KvmVmGuard {
+    type Target = KvmVm;
+
+    fn deref(&self) -> &KvmVm {
+        self.arc()
+    }
+}
+
+impl Drop for KvmVmGuard {
+    fn drop(&mut self) {
+        if let Some(vm) = &self.0 {
+            vm.shutdown_vcpus();
+        }
+    }
+}
+
+/// `PUT /snapshot/prepare`: what a load would do before reading the snapshot, from the machine
+/// configuration instead. Guest memory (and the hotpluggable region, if configured) is set up as
+/// the load would and registered with KVM, and the VM and its vCPUs are created. With a `Uffd`
+/// or `SharedMemfd` backend, memory is also registered with a UFFD, which is handed to the
+/// backend (plus the memfd, for `SharedMemfd`). With `File`, the memory file is mapped
+/// privately: it must already exist at its full size, but since pages are read from it on
+/// fault and nothing faults before the load, its content may be written until then. The vCPU
+/// threads are started as well, paused, waiting for their state (their seccomp filter goes on
+/// once they have it: the state-setting ioctls are not in the vCPU filter, and the thread runs
+/// nothing but its event loop until then). The load then checks the snapshot against what was
+/// prepared and applies the snapshot's plug state.
+///
+/// Registering memory with KVM is the dominant cost of a load on hosts that allocate per-page
+/// slot metadata eagerly (about 0.5 ms per GiB on 5.10); this takes it out of the pause, along
+/// with the thread creation.
+pub fn prepare_vm(
+    vm_resources: &VmResources,
+    mem_backend: &MemBackendConfig,
+    seccomp_filters: &BpfThreadMap,
+) -> Result<PreparedVm, StartMicrovmError> {
+    vm_resources.validate()?;
+    let machine_config = &vm_resources.machine_config;
+    let vcpu_count = kvm_vcpu_count(machine_config)?;
+    let cpu_template = machine_config.cpu_template.get_cpu_template()?;
+    let vcpu_filter = seccomp_filters
+        .get("vcpu")
+        .ok_or_else(|| StartMicrovmError::MissingSeccompFilters("vcpu".to_string()))?
+        .clone();
+
+    let kvm = Kvm::new(cpu_template.kvm_capabilities.clone())?;
+    let mut vm = KvmVm::new(kvm)?;
+
+    // The memfd guest memory is backed by, kept until the handshake carried it.
+    let mut memfd_backing = None;
+    if mem_backend.backend_type == MemBackendType::File {
+        // The layout a boot gives, and a snapshot of it records: the DRAM regions, then the
+        // hotpluggable one, consecutive in the file.
+        let mut regions =
+            crate::arch::arch_memory_regions(mib_to_bytes(machine_config.mem_size_mib))
+                .map_err(StartMicrovmError::GuestMemory)?;
+        let hotplug = match &vm_resources.memory_hotplug {
+            Some(config) => {
+                let addr = allocate_virtio_mem_address(&vm, config.total_size_mib)?;
+                let size = u64_to_usize(u32_mib_to_bytes(config.total_size_mib));
+                regions.push((addr, size));
+                Some(u64_to_usize(u32_mib_to_bytes(config.slot_size_mib)))
+            }
+            None => None,
+        };
+        let total = regions.iter().map(|&(_, size)| size as u64).sum::<u64>();
+        let file = File::open(&mem_backend.backend_path).map_err(StartMicrovmError::MemoryFile)?;
+        let len = file
+            .metadata()
+            .map_err(StartMicrovmError::MemoryFile)?
+            .len();
+        if len < total {
+            return Err(StartMicrovmError::MemoryFileSize(len, total));
+        }
+        let mut guest_memory = crate::vstate::memory::snapshot_file(
+            file,
+            &regions,
+            machine_config.track_dirty_pages,
+            machine_config.huge_pages,
+        )
+        .map_err(StartMicrovmError::GuestMemory)?;
+        let hotplug_region = hotplug.map(|slot_size| (guest_memory.pop().unwrap(), slot_size));
+        vm.register_dram_memory_regions(guest_memory)?;
+        if let Some((region, slot_size)) = hotplug_region {
+            vm.register_hotpluggable_memory_region(region, slot_size)?;
+        }
+    } else {
+        let share_memfd = mem_backend.backend_type == MemBackendType::SharedMemfd;
+        let (guest_memory, backing) = vm_resources
+            .allocate_guest_memory_backed(share_memfd)
+            .map_err(StartMicrovmError::GuestMemory)?;
+        memfd_backing = backing;
+        vm.register_dram_memory_regions(guest_memory)?;
+        allocate_hotpluggable_memory(&mut vm, vm_resources, memfd_backing.as_mut())?;
+
+        let uffd = persist::register_uffd(vm.guest_memory().iter().map(|region| &region.inner))
+            .map_err(StartMicrovmError::Uffd)?;
+        vm.set_uffd(Some(uffd));
+    }
+
+    let vm = KvmVmGuard::new(vm);
+    // All memslots are registered by now, see `create_vcpus`.
+    let vcpus = vm.create_vcpus(vcpu_count)?;
+    // The threads wait, paused, for the load.
+    vm.start_vcpus_deferred_seccomp(vcpus, vcpu_filter)?;
+
+    // Hand guest memory to the backend last, once nothing else can fail (see
+    // `build_microvm_for_boot`). The uffd comes first and the memfd last; this order is part of
+    // the API.
+    if let Some(uffd) = vm.uffd() {
+        let mut fds = vec![uffd.as_raw_fd()];
+        if let Some(backing) = &memfd_backing {
+            fds.push(backing.file.as_raw_fd());
+        }
+        Handshake::new(
+            vm.guest_memory().iter().map(|region| &region.inner),
+            machine_config.huge_pages,
+        )
+        .send(&mem_backend.backend_path, &fds)
+        .map_err(StartMicrovmError::MemBackend)?;
+    }
+
+    Ok(PreparedVm {
+        vm,
+        vcpus_started: true,
+        mem_backend: mem_backend.clone(),
+    })
+}
+
+/// Allocates and registers the hotpluggable region if memory hotplug is configured, returning its
+/// guest address. Done as soon as the VM exists so that every consumer of the `GuestMemoryMmap`
+/// sees the region. The address comes from a fresh allocator, so it is the same at boot and at
+/// prepare, and the one a snapshot of that boot records.
+fn allocate_hotpluggable_memory(
+    vm: &mut KvmVm,
+    vm_resources: &VmResources,
+    memfd_backing: Option<&mut MemfdBacking>,
+) -> Result<Option<GuestAddress>, StartMicrovmError> {
+    let Some(memory_hotplug) = &vm_resources.memory_hotplug else {
+        return Ok(None);
+    };
+    let addr = allocate_virtio_mem_address(vm, memory_hotplug.total_size_mib)?;
+    let hotplug_memory_region = vm_resources
+        .allocate_memory_region(
+            addr,
+            u64_to_usize(u32_mib_to_bytes(memory_hotplug.total_size_mib)),
+            memfd_backing,
+        )
+        .map_err(StartMicrovmError::GuestMemory)?;
+    vm.register_hotpluggable_memory_region(
+        hotplug_memory_region,
+        u64_to_usize(u32_mib_to_bytes(memory_hotplug.slot_size_mib)),
+    )?;
+    Ok(Some(addr))
 }
 
 /// Builds and starts a microVM based on the current Firecracker VmResources configuration.
@@ -218,23 +422,8 @@ pub fn build_microvm_for_boot(
 
     // Allocate memory as soon as possible to make hotpluggable memory available to all consumers,
     // before they clone the GuestMemoryMmap object
-    let virtio_mem_addr = if let Some(memory_hotplug) = &vm_resources.memory_hotplug {
-        let addr = allocate_virtio_mem_address(&vm, memory_hotplug.total_size_mib)?;
-        let hotplug_memory_region = vm_resources
-            .allocate_memory_region(
-                addr,
-                u64_to_usize(u32_mib_to_bytes(memory_hotplug.total_size_mib)),
-                memfd_backing.as_mut(),
-            )
-            .map_err(StartMicrovmError::GuestMemory)?;
-        vm.register_hotpluggable_memory_region(
-            hotplug_memory_region,
-            u64_to_usize(u32_mib_to_bytes(memory_hotplug.slot_size_mib)),
-        )?;
-        Some(addr)
-    } else {
-        None
-    };
+    let virtio_mem_addr =
+        allocate_hotpluggable_memory(&mut vm, vm_resources, memfd_backing.as_mut())?;
 
     let kvm_vm = Arc::new(vm);
     let vm = Vm::Kvm(kvm_vm.clone());
@@ -500,25 +689,28 @@ pub enum BuildMicrovmFromSnapshotError {
     StartVcpus(#[from] crate::StartVcpusError),
     /// Failed to restore vCPUs: {0}
     RestoreVcpus(#[from] VcpuError),
+    /// Failed to hand the vCPU threads their state: {0}
+    VcpuMessage(#[from] VmmError),
     /// Failed to restore devices: {0}
     RestoreDevices(#[from] DeviceManagerPersistError),
     /// clock_realtime is not supported on aarch64.
     UnsupportedClockRealtime,
 }
 
-/// Align restored TSC offsets before starting any vCPU threads.
+/// Align restored TSC offsets before any vCPU runs. `vcpu_fds` are the vCPUs' fds in index
+/// order (the vCPU threads, if started, are paused).
 #[cfg(target_arch = "x86_64")]
-fn synchronize_tsc_offsets(vcpus: &[crate::Vcpu]) {
-    let reference = vcpus
+fn synchronize_tsc_offsets(vcpu_fds: &[&VcpuFd]) {
+    let reference = vcpu_fds
         .first()
         .expect("TSC synchronization requires at least one vCPU");
     // KVM_VCPU_TSC_OFFSET is supported since Linux 5.16 (commit 828ca89628bf).
     // Probe the attribute to keep restore best-effort on older hosts.
-    if !reference.kvm_vcpu.supports_tsc_offset_attr() {
+    if !KvmVcpu::supports_tsc_offset_attr(reference) {
         crate::logger::debug!("KVM does not support TSC offset synchronization");
         return;
     }
-    let offset = match reference.kvm_vcpu.get_tsc_offset() {
+    let offset = match KvmVcpu::get_tsc_offset(reference) {
         Ok(offset) => offset,
         Err(err) => {
             crate::logger::warn!("Failed to read vCPU 0 TSC offset: {err}");
@@ -527,12 +719,9 @@ fn synchronize_tsc_offsets(vcpus: &[crate::Vcpu]) {
     };
 
     let mut synchronized = true;
-    for vcpu in vcpus {
-        if let Err(err) = vcpu.kvm_vcpu.set_tsc_offset(offset) {
-            crate::logger::warn!(
-                "Failed to synchronize vCPU {} TSC offset: {err}",
-                vcpu.kvm_vcpu.index
-            );
+    for (index, fd) in vcpu_fds.iter().enumerate() {
+        if let Err(err) = KvmVcpu::set_tsc_offset(fd, offset) {
+            crate::logger::warn!("Failed to synchronize vCPU {index} TSC offset: {err}");
             synchronized = false;
         }
     }
@@ -541,17 +730,36 @@ fn synchronize_tsc_offsets(vcpus: &[crate::Vcpu]) {
     }
 }
 
-/// Builds and starts a microVM based on the provided MicrovmState.
+/// The [`PreparedVm`] of a load without a prior `snapshot/prepare`: the VM is created now, and
+/// `guest_memory`, allocated from the snapshot's layout, is registered with the plug state the
+/// snapshot recorded. The vCPUs are left for the load to create.
+pub fn prepare_vm_from_snapshot(
+    microvm_state: &MicrovmState,
+    guest_memory: Vec<GuestRegionMmap>,
+    uffd: Option<Uffd>,
+    mem_backend: &MemBackendConfig,
+) -> Result<PreparedVm, StartMicrovmError> {
+    let kvm = Kvm::new(microvm_state.kvm_state.kvm_cap_modifiers.clone())?;
+    // Set up KVM VM and register memory regions.
+    let mut vm = KvmVm::new(kvm)?;
+    vm.restore_memory_regions(guest_memory, &microvm_state.vm_state.memory)?;
+    vm.set_uffd(uffd);
+    Ok(PreparedVm {
+        vm: KvmVmGuard::new(vm),
+        vcpus_started: false,
+        mem_backend: mem_backend.clone(),
+    })
+}
+
+/// Builds and starts a microVM based on the provided MicrovmState, on a [`PreparedVm`].
 ///
 /// An `Arc` reference of the built `Vmm` is also plugged in the `EventManager`, while another
 /// is returned.
-#[allow(clippy::too_many_arguments)]
 pub fn build_microvm_from_snapshot(
     instance_info: &InstanceInfo,
     event_manager: &mut EventManager,
-    microvm_state: MicrovmState,
-    guest_memory: Vec<GuestRegionMmap>,
-    uffd: Option<Uffd>,
+    mut microvm_state: MicrovmState,
+    prepared: PreparedVm,
     seccomp_filters: &BpfThreadMap,
     vm_resources: &mut VmResources,
     clock_realtime: bool,
@@ -563,60 +771,105 @@ pub fn build_microvm_from_snapshot(
     // Reject an out-of-range vCPU count before doing any work for the restore.
     let vcpu_count = kvm_vcpu_count(&vm_resources.machine_config)?;
 
-    let kvm = Kvm::new(microvm_state.kvm_state.kvm_cap_modifiers.clone())
-        .map_err(StartMicrovmError::Kvm)?;
-    // Set up KVM VM and register memory regions.
-    // Build custom CPU config if a custom template is provided.
-    let mut vm = KvmVm::new(kvm).map_err(StartMicrovmError::KvmVm)?;
+    // Until the `Vmm` owns the VM, `vm_guard` shuts the vCPU threads down if the build fails.
+    let PreparedVm {
+        vm: vm_guard,
+        vcpus_started,
+        mem_backend: _,
+    } = prepared;
+    let kvm_vm = Arc::clone(vm_guard.arc());
 
-    vm.restore_memory_regions(guest_memory, &microvm_state.vm_state.memory)
-        .map_err(StartMicrovmError::KvmVm)?;
-    vm.set_uffd(uffd);
-
-    let kvm_vm = Arc::new(vm);
     let pmem_devices = microvm_state
         .device_states
         .restore_pmem_devices(&kvm_vm, kvm_vm.guest_memory())?;
 
-    // All memslots are registered by now, see `create_vcpus`.
-    let mut vcpus = kvm_vm
-        .create_vcpus(vcpu_count)
-        .map_err(StartMicrovmError::KvmVm)?;
+    // All memslots are registered by now, see `create_vcpus`. `None` when `snapshot/prepare`
+    // created the vCPUs and started their threads already.
+    let mut vcpus = match vcpus_started {
+        true => None,
+        false => Some(
+            kvm_vm
+                .create_vcpus(vcpu_count)
+                .map_err(StartMicrovmError::KvmVm)?,
+        ),
+    };
+
+    #[cfg(target_arch = "aarch64")]
+    let mpidrs = construct_kvm_mpidrs(&microvm_state.vcpu_states);
+    let vcpu_states = std::mem::take(&mut microvm_state.vcpu_states);
+
+    // The vCPUs' fds in index order, whether the vCPUs are still here or already on their
+    // (paused) threads, for the TSC ioctls below.
+    let mut handles = kvm_vm.vcpus_handles();
+    #[cfg(target_arch = "x86_64")]
+    fn vcpu_fds<'a>(
+        vcpus: &'a Option<Vec<Vcpu>>,
+        handles: &'a [crate::VcpuHandle],
+    ) -> Vec<&'a VcpuFd> {
+        match vcpus {
+            Some(vcpus) => vcpus.iter().map(|vcpu| &vcpu.kvm_vcpu.fd).collect(),
+            None => handles.iter().map(|handle| &handle.vcpu_fd).collect(),
+        }
+    }
 
     #[cfg(target_arch = "x86_64")]
     {
         // Scale TSC to match, extract the TSC freq from the state if specified
-        if let Some(state_tsc) = microvm_state.vcpu_states[0].tsc_khz {
+        if let Some(state_tsc) = vcpu_states[0].tsc_khz {
             // Scale the TSC frequency for all VCPUs. If a TSC frequency is not specified in the
             // snapshot, by default it uses the host frequency.
-            if vcpus[0].kvm_vcpu.is_tsc_scaling_required(state_tsc)? {
-                for vcpu in &vcpus {
-                    vcpu.kvm_vcpu.set_tsc_khz(state_tsc)?;
+            let fds = vcpu_fds(&vcpus, &handles);
+            if KvmVcpu::is_tsc_scaling_required(fds[0], state_tsc)? {
+                for fd in &fds {
+                    KvmVcpu::set_tsc_khz(fd, state_tsc)?;
                 }
             }
         }
     }
 
-    // Restore vcpus kvm state.
-    for (vcpu, state) in vcpus.iter_mut().zip(microvm_state.vcpu_states.iter()) {
-        vcpu.kvm_vcpu
-            .restore_state(state)
-            .map_err(VcpuError::VcpuResponse)
-            .map_err(BuildMicrovmFromSnapshotError::RestoreVcpus)?;
+    // Restore vcpus kvm state: here, or on the vCPU threads if they are already running.
+    match &vcpus {
+        Some(vcpus) => {
+            for (vcpu, state) in vcpus.iter().zip(vcpu_states.iter()) {
+                vcpu.kvm_vcpu
+                    .restore_state(state)
+                    .map_err(VcpuError::VcpuResponse)
+                    .map_err(BuildMicrovmFromSnapshotError::RestoreVcpus)?;
+            }
+        }
+        None => {
+            for (handle, state) in handles.iter_mut().zip(vcpu_states) {
+                handle
+                    .send_event(crate::VcpuEvent::RestoreState(Box::new(state)))
+                    .map_err(|_| VmmError::VcpuMessage)?;
+            }
+            for handle in handles.iter() {
+                match handle
+                    .response_receiver()
+                    .recv_timeout(crate::RECV_TIMEOUT_SEC)
+                {
+                    Ok(crate::VcpuResponse::RestoredState) => {}
+                    Ok(crate::VcpuResponse::Error(err)) => {
+                        return Err(BuildMicrovmFromSnapshotError::RestoreVcpus(err));
+                    }
+                    _ => return Err(VmmError::VcpuMessage.into()),
+                }
+            }
+        }
     }
 
     // Restoring TSC MSRs separately can leave different offsets on each vCPU.
     // Preserve vCPU0's restored timeline while preventing time from going backwards
     // when the guest migrates between vCPUs.
     #[cfg(target_arch = "x86_64")]
-    synchronize_tsc_offsets(&vcpus);
+    synchronize_tsc_offsets(&vcpu_fds(&vcpus, &handles));
+    drop(handles);
 
     #[cfg(target_arch = "aarch64")]
     {
         if clock_realtime {
             return Err(BuildMicrovmFromSnapshotError::UnsupportedClockRealtime);
         }
-        let mpidrs = construct_kvm_mpidrs(&microvm_state.vcpu_states);
         // Restore kvm vm state.
         kvm_vm.restore_state(&mpidrs, &microvm_state.vm_state)?;
     }
@@ -657,15 +910,20 @@ pub fn build_microvm_from_snapshot(
         device_manager,
         can_create_diff_snapshots: true,
     };
+    // From here on the `Vmm` owns the VM and its `Drop` shuts the vCPUs down.
+    drop(vm_guard.into_inner());
 
-    // Move vcpus to their own threads and start their state machine in the 'Paused' state.
-    kvm_vm.start_vcpus(
-        vcpus,
-        seccomp_filters
-            .get("vcpu")
-            .ok_or(BuildMicrovmFromSnapshotError::MissingVcpuSeccompFilters)?
-            .clone(),
-    )?;
+    // Move vcpus to their own threads and start their state machine in the 'Paused' state,
+    // unless `snapshot/prepare` did so already.
+    if let Some(vcpus) = vcpus.take() {
+        kvm_vm.start_vcpus(
+            vcpus,
+            seccomp_filters
+                .get("vcpu")
+                .ok_or(BuildMicrovmFromSnapshotError::MissingVcpuSeccompFilters)?
+                .clone(),
+        )?;
+    }
 
     let vmm = Arc::new(Mutex::new(vmm));
     vmm.lock().unwrap().instance_info.state = VmState::Paused;
@@ -1011,7 +1269,7 @@ pub(crate) mod tests {
             let count = u8::try_from(offsets.len()).unwrap();
             let source_vm = setup_vm_with_memory(0x1000);
             let source_vcpus = source_vm.create_vcpus(count).unwrap();
-            if !source_vcpus[0].kvm_vcpu.supports_tsc_offset_attr() {
+            if !KvmVcpu::supports_tsc_offset_attr(&source_vcpus[0].kvm_vcpu.fd) {
                 eprintln!("Skipping TSC offset synchronization: KVM attribute unavailable");
                 return;
             }
@@ -1026,19 +1284,20 @@ pub(crate) mod tests {
             for ((vcpu, state), &offset) in vcpus.iter().zip(&states).zip(offsets) {
                 vcpu.kvm_vcpu.restore_state(state).unwrap();
                 // Establish exact offsets without depending on KVM's MSR-write heuristics.
-                vcpu.kvm_vcpu.set_tsc_offset(offset).unwrap();
-                assert_eq!(vcpu.kvm_vcpu.get_tsc_offset().unwrap(), offset);
+                KvmVcpu::set_tsc_offset(&vcpu.kvm_vcpu.fd, offset).unwrap();
+                assert_eq!(KvmVcpu::get_tsc_offset(&vcpu.kvm_vcpu.fd).unwrap(), offset);
             }
 
-            synchronize_tsc_offsets(&vcpus);
-            for vcpu in &vcpus {
-                assert_eq!(vcpu.kvm_vcpu.get_tsc_offset().unwrap(), offsets[0]);
+            let fds: Vec<_> = vcpus.iter().map(|vcpu| &vcpu.kvm_vcpu.fd).collect();
+            synchronize_tsc_offsets(&fds);
+            for fd in &fds {
+                assert_eq!(KvmVcpu::get_tsc_offset(fd).unwrap(), offsets[0]);
             }
 
             // The subsequent VM clock restore must preserve the synchronized offsets.
             vm.restore_state(&vm_state, false).unwrap();
-            for vcpu in &vcpus {
-                assert_eq!(vcpu.kvm_vcpu.get_tsc_offset().unwrap(), offsets[0]);
+            for fd in &fds {
+                assert_eq!(KvmVcpu::get_tsc_offset(fd).unwrap(), offsets[0]);
             }
         }
     }

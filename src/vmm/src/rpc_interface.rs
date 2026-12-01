@@ -12,6 +12,7 @@ use super::persist::{create_snapshot, restore_from_snapshot};
 use super::resources::{ResourcesError, VmResources};
 use super::{Vmm, VmmError};
 use crate::EventManager;
+use crate::builder::{self, PreparedVm};
 use crate::cpu_config::templates::{CustomCpuTemplate, GuestConfigError};
 use crate::device_manager::pci_mngr::PciManagerError;
 use crate::devices::virtio::balloon::device::{HintingStatus, StartHintingCmd};
@@ -33,7 +34,7 @@ use crate::vmm_config::device_passthrough::{
 use crate::vmm_config::drive::{BlockDeviceConfig, BlockDeviceUpdateConfig, DriveError};
 use crate::vmm_config::enclave::{EnclaveConfig, EnclaveConfigError};
 use crate::vmm_config::entropy::{EntropyDeviceConfig, EntropyDeviceError};
-use crate::vmm_config::instance_info::InstanceInfo;
+use crate::vmm_config::instance_info::{InstanceInfo, VmState};
 use crate::vmm_config::machine_config::{MachineConfig, MachineConfigError, MachineConfigUpdate};
 use crate::vmm_config::memory_hotplug::{
     MemoryHotplugConfig, MemoryHotplugConfigError, MemoryHotplugSizeUpdate,
@@ -45,7 +46,10 @@ use crate::vmm_config::net::{
 };
 use crate::vmm_config::pmem::{PmemConfig, PmemConfigError, PmemDeviceUpdateConfig};
 use crate::vmm_config::serial::SerialConfig;
-use crate::vmm_config::snapshot::{CreateSnapshotParams, LoadSnapshotParams, SnapshotType};
+use crate::vmm_config::snapshot::{
+    CreateSnapshotParams, LoadSnapshotParams, MemBackendType, PrepareLoadParams,
+    SnapshotMemoryResponse, SnapshotType,
+};
 use crate::vmm_config::vsock::{VsockConfigError, VsockDeviceConfig};
 use crate::vmm_config::{self, HotplugDeviceConfig, RateLimiterUpdate};
 
@@ -71,6 +75,9 @@ pub enum VmmAction {
     GetBalloonConfig,
     /// Get the ballon device latest statistics.
     GetBalloonStats,
+    /// Get (and consume) the guest memory pages dirtied since the last snapshot or dirty-pages
+    /// request, for pre-copy. Only allowed with a memory backend attached.
+    GetDirtyPages,
     /// Get complete microVM configuration in JSON format.
     GetFullVmConfig,
     /// Get MMDS contents.
@@ -105,6 +112,10 @@ pub enum VmmAction {
     /// This also pauses device emulation: `ApiServerAdapter::handle_request` stops
     /// polling the event loop and only serves API requests until `Resume`.
     Pause,
+    /// Set up guest memory and the KVM VM for a coming `LoadSnapshot`, from the machine
+    /// configuration, so that the load itself has less to do. This action can only be called
+    /// before the microVM has booted.
+    PrepareLoad(PrepareLoadParams),
     /// Repopulate the MMDS contents.
     PutMMDS(Value),
     /// Configure the guest vCPU features.
@@ -219,6 +230,8 @@ pub enum VmmActionError {
     OperationNotSupportedPostBoot,
     /// The requested operation is not supported before starting the microVM.
     OperationNotSupportedPreBoot,
+    /// Prepare load error: {0}
+    PrepareLoad(#[from] PrepareLoadError),
     /// Start microvm error: {0}
     StartMicrovm(#[from] StartMicrovmError),
     /// Vsock config error: {0}
@@ -248,7 +261,7 @@ pub enum VmmActionError {
 /// The enum represents the response sent by the VMM in case of success. The response is either
 /// empty, when no data needs to be sent, or an internal VMM structure.
 #[allow(clippy::large_enum_variant)]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum VmmData {
     /// The balloon device configuration.
     BalloonConfig(BalloonDeviceConfig),
@@ -272,6 +285,9 @@ pub enum VmmData {
     VirtioMemStatus(VirtioMemStatus),
     /// The status of the virtio-balloon hinting run
     HintingStatus(HintingStatus),
+    /// Which pages of the shared guest memory make up a snapshot; returned by `snapshot/create`
+    /// and `snapshot/dirty-pages` when a memory backend is attached.
+    SnapshotMemory(SnapshotMemoryResponse),
 }
 
 fn mmds_patch_data(
@@ -317,6 +333,12 @@ pub struct PrebootApiController<'a> {
     // Configuring boot specific resources will set this to true.
     // Loading from snapshot will not be allowed once this is true.
     boot_path: bool,
+    // Setting the machine configuration (or memory hotplug) sets this to true. Loading from
+    // snapshot is then only allowed through a prepared VM, which is what the configuration is
+    // for; otherwise the snapshot would silently override it.
+    machine_configured: bool,
+    // The VM `PUT /snapshot/prepare` set up for the coming `PUT /snapshot/load`.
+    prepared_vm: Option<PreparedVm>,
     // Some PrebootApiRequest errors are irrecoverable and Firecracker
     // should cleanly teardown if they occur.
     fatal_error: Option<BuildMicrovmFromRequestsError>,
@@ -332,6 +354,8 @@ impl fmt::Debug for PrebootApiController<'_> {
             .field("event_manager", &"?")
             .field("built_vmm", &self.built_vmm)
             .field("boot_path", &self.boot_path)
+            .field("machine_configured", &self.machine_configured)
+            .field("prepared_vm", &self.prepared_vm.is_some())
             .field("fatal_error", &self.fatal_error)
             .finish()
     }
@@ -346,6 +370,21 @@ pub enum LoadSnapshotError {
     RestoreFromSnapshot(#[from] RestoreFromSnapshotError),
     /// Failed to resume microVM: {0}
     ResumeMicrovm(#[from] VmmError),
+}
+
+/// Error type for [`PrebootApiController::prepare_load`]
+#[derive(Debug, thiserror::Error, displaydoc::Display)]
+pub enum PrepareLoadError {
+    /// Preparing a snapshot load is not allowed after configuring boot-specific resources.
+    NotAllowed,
+    /// A VM is already prepared.
+    AlreadyPrepared,
+    /// The machine configuration cannot change once a VM is prepared.
+    MachineConfigFrozen,
+    /// Cannot restore hugetlbfs backed memory by mapping the memory file. Please use uffd.
+    HugetlbfsFile,
+    /// Failed to prepare the VM: {0}
+    Prepare(#[from] StartMicrovmError),
 }
 
 /// Shorthand type for a request containing a boxed VmmAction.
@@ -381,6 +420,8 @@ impl<'a> PrebootApiController<'a> {
             event_manager,
             built_vmm: None,
             boot_path: false,
+            machine_configured: false,
+            prepared_vm: None,
             fatal_error: None,
         }
     }
@@ -504,6 +545,9 @@ impl<'a> PrebootApiController<'a> {
             LoadSnapshot(config) => self
                 .load_snapshot(&config)
                 .map_err(VmmActionError::LoadSnapshot),
+            PrepareLoad(config) => self
+                .prepare_load(&config)
+                .map_err(VmmActionError::PrepareLoad),
             PatchMMDS(value) => mmds_patch_data(
                 self.vm_resources
                     .locked_mmds_or_default()
@@ -542,6 +586,7 @@ impl<'a> PrebootApiController<'a> {
             | Pause
             | Resume
             | GetBalloonStats
+            | GetDirtyPages
             | GetMemoryHotplugStatus
             | UpdateBalloon(_)
             | UpdateBalloonStatistics(_)
@@ -628,7 +673,8 @@ impl<'a> PrebootApiController<'a> {
         &mut self,
         cfg: MachineConfigUpdate,
     ) -> Result<VmmData, VmmActionError> {
-        self.boot_path = true;
+        self.check_machine_config_not_frozen()?;
+        self.machine_configured = true;
         self.vm_resources
             .update_machine_config(&cfg)
             .map(|()| VmmData::Empty)
@@ -639,8 +685,18 @@ impl<'a> PrebootApiController<'a> {
         &mut self,
         cpu_template: CustomCpuTemplate,
     ) -> Result<VmmData, VmmActionError> {
+        self.check_machine_config_not_frozen()?;
         self.vm_resources.set_custom_cpu_template(cpu_template);
         Ok(VmmData::Empty)
+    }
+
+    /// A prepared VM was built from the machine configuration, memory hotplug configuration and
+    /// CPU template as they were; changing them afterwards would be silently ignored.
+    fn check_machine_config_not_frozen(&self) -> Result<(), VmmActionError> {
+        if self.prepared_vm.is_some() {
+            return Err(PrepareLoadError::MachineConfigFrozen.into());
+        }
+        Ok(())
     }
 
     fn set_vsock_device(&mut self, cfg: VsockDeviceConfig) -> Result<VmmData, VmmActionError> {
@@ -675,9 +731,10 @@ impl<'a> PrebootApiController<'a> {
         &mut self,
         cfg: MemoryHotplugConfig,
     ) -> Result<VmmData, VmmActionError> {
+        self.check_machine_config_not_frozen()?;
         self.vm_resources.compatible_with_memory_hotplug()?;
 
-        self.boot_path = true;
+        self.machine_configured = true;
         self.vm_resources.set_memory_hotplug_config(cfg)?;
         Ok(VmmData::Empty)
     }
@@ -693,6 +750,9 @@ impl<'a> PrebootApiController<'a> {
     // On success, this command will end the pre-boot stage and this controller
     // will be replaced by a runtime controller.
     fn start_microvm(&mut self) -> Result<VmmData, VmmActionError> {
+        if self.prepared_vm.is_some() {
+            return Err(PrepareLoadError::AlreadyPrepared.into());
+        }
         if let Some(enclave_config) = &self.vm_resources.enclave {
             let enclave_config = enclave_config.clone();
             crate::nitro_enclave::enclave_builder::build_and_boot_enclave(
@@ -730,6 +790,34 @@ impl<'a> PrebootApiController<'a> {
         }
     }
 
+    /// `PUT /snapshot/prepare`: sets up the VM for the coming load from the machine configuration
+    /// (see [`builder::prepare_vm`]). Rejected once boot-specific resources are configured, as a
+    /// load is, since they would be silently dropped; and twice.
+    fn prepare_load(&mut self, params: &PrepareLoadParams) -> Result<VmmData, PrepareLoadError> {
+        if self.boot_path {
+            return Err(PrepareLoadError::NotAllowed);
+        }
+        if self.prepared_vm.is_some() {
+            return Err(PrepareLoadError::AlreadyPrepared);
+        }
+        if params.mem_backend.backend_type == MemBackendType::File
+            && self.vm_resources.machine_config.huge_pages.is_hugetlbfs()
+        {
+            return Err(PrepareLoadError::HugetlbfsFile);
+        }
+        let prepare_start_us = get_time_us(ClockType::Monotonic);
+        self.prepared_vm = Some(builder::prepare_vm(
+            self.vm_resources,
+            &params.mem_backend,
+            self.seccomp_filters,
+        )?);
+        debug!(
+            "'prepare load' VMM action took {} us.",
+            get_time_us(ClockType::Monotonic) - prepare_start_us
+        );
+        Ok(VmmData::Empty)
+    }
+
     // On success, this command will end the pre-boot stage and this controller
     // will be replaced by a runtime controller.
     fn load_snapshot(
@@ -738,7 +826,9 @@ impl<'a> PrebootApiController<'a> {
     ) -> Result<VmmData, LoadSnapshotError> {
         let load_start_us = get_time_us(ClockType::Monotonic);
 
-        if self.boot_path {
+        // Boot-specific resources would be dropped; so would the machine configuration, unless a
+        // VM was prepared from it.
+        if self.boot_path || (self.machine_configured && self.prepared_vm.is_none()) {
             let err = LoadSnapshotError::LoadSnapshotNotAllowed;
             info!("{}", err);
             return Err(err);
@@ -751,10 +841,14 @@ impl<'a> PrebootApiController<'a> {
             self.seccomp_filters,
             load_params,
             self.vm_resources,
+            &mut self.prepared_vm,
         )
-        .inspect_err(|_| {
-            // If restore fails, we consider the process is too dirty to recover.
-            self.fatal_error = Some(BuildMicrovmFromRequestsError::Restore);
+        .inspect_err(|err| {
+            // If restore fails, we consider the process is too dirty to recover; except when
+            // the snapshot was rejected against the prepared VM, before anything was done.
+            if !matches!(err, RestoreFromSnapshotError::Prepared(_)) {
+                self.fatal_error = Some(BuildMicrovmFromRequestsError::Restore);
+            }
         })?;
         // Resume VM
         if load_params.resume_vm {
@@ -809,6 +903,18 @@ impl RuntimeApiController {
                 .expect("Poisoned lock")
                 .latest_balloon_stats()
                 .map(VmmData::BalloonStats)
+                .map_err(VmmActionError::InternalVmm),
+            GetDirtyPages => self
+                .vmm
+                .lock()
+                .expect("Poisoned lock")
+                .dirty_pages()
+                .map(|memory| {
+                    VmmData::SnapshotMemory(SnapshotMemoryResponse {
+                        snapshot_type: None,
+                        memory,
+                    })
+                })
                 .map_err(VmmActionError::InternalVmm),
             GetFullVmConfig => Ok(VmmData::FullVmConfig(
                 self.vmm.lock().expect("Poisoned lock").full_config(),
@@ -963,6 +1069,7 @@ impl RuntimeApiController {
             | ConfigureMetrics(_)
             | ConfigureSerial(_)
             | LoadSnapshot(_)
+            | PrepareLoad(_)
             | PutCpuConfiguration(_)
             | SetBalloonDevice(_)
             | SetEnclaveConfig(_)
@@ -990,6 +1097,12 @@ impl RuntimeApiController {
 
     /// Pauses the microVM by pausing the vCPUs.
     ///
+    /// Whether the microVM is paused: `ApiServerAdapter::handle_request` then stops polling
+    /// the event loop and only serves API requests.
+    pub fn vm_paused(&self) -> bool {
+        self.vmm.lock().expect("Poisoned lock").instance_info.state == VmState::Paused
+    }
+
     /// Device emulation is not stopped here; `ApiServerAdapter::handle_request` stops
     /// polling the event loop once this returns `Ok`.
     pub fn pause(&mut self) -> Result<VmmData, VmmActionError> {
@@ -1048,12 +1161,18 @@ impl RuntimeApiController {
         if create_params.snapshot_type == SnapshotType::Diff {
             log_dev_preview_warning("Virtual machine diff snapshots", None);
         }
+        if create_params.snapshot_type == SnapshotType::Backend {
+            log_dev_preview_warning("Virtual machine backend snapshots", None);
+        }
 
         let mut locked_vmm = self.vmm.lock().unwrap();
         let vm_info = VmInfo::from(&*locked_vmm);
         let create_start_us = get_time_us(ClockType::Monotonic);
 
-        create_snapshot(&mut locked_vmm, &vm_info, create_params)?;
+        if create_params.pause {
+            locked_vmm.pause_vm()?;
+        }
+        let layout = create_snapshot(&mut locked_vmm, &vm_info, create_params)?;
 
         match create_params.snapshot_type {
             SnapshotType::Full => {
@@ -1066,7 +1185,7 @@ impl RuntimeApiController {
                     elapsed_time_us
                 );
             }
-            SnapshotType::Diff => {
+            SnapshotType::Diff | SnapshotType::Backend => {
                 let elapsed_time_us = update_metric_with_elapsed_time(
                     &METRICS.latencies_us.vmm_diff_create_snapshot,
                     create_start_us,
@@ -1077,7 +1196,13 @@ impl RuntimeApiController {
                 );
             }
         }
-        Ok(VmmData::Empty)
+        Ok(match layout {
+            Some(memory) => VmmData::SnapshotMemory(SnapshotMemoryResponse {
+                snapshot_type: Some(create_params.snapshot_type),
+                memory,
+            }),
+            None => VmmData::Empty,
+        })
     }
 
     /// Updates block device properties:
@@ -1381,8 +1506,9 @@ mod tests {
             CreateSnapshotParams {
                 snapshot_type: SnapshotType::Full,
                 snapshot_path: PathBuf::new(),
-                mem_file_path: PathBuf::new(),
+                mem_file_path: Some(PathBuf::new()),
                 sync_snapshot_files: true,
+                pause: false,
             },
         )));
         check_unsupported(preboot_request(VmmAction::SendCtrlAltDel));
@@ -1468,10 +1594,10 @@ mod tests {
         check_unsupported(runtime_request(VmmAction::LoadSnapshot(
             LoadSnapshotParams {
                 snapshot_path: PathBuf::new(),
-                mem_backend: MemBackendConfig {
+                mem_backend: Some(MemBackendConfig {
                     backend_type: MemBackendType::File,
                     backend_path: PathBuf::new(),
-                },
+                }),
                 track_dirty_pages: false,
                 resume_vm: false,
                 network_overrides: vec![],

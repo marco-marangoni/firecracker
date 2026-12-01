@@ -168,7 +168,7 @@ use crate::vmm_config::machine_config::MachineConfig;
 use crate::vmm_config::memory_hotplug::MemoryHotplugConfig;
 use crate::vmm_config::mmds::MmdsConfig;
 use crate::vmm_config::net::NetworkInterfaceConfig;
-use crate::vmm_config::snapshot::SnapshotType;
+use crate::vmm_config::snapshot::{MemBackendType, SnapshotMemoryLayout, SnapshotType};
 use crate::vmm_config::vsock::VsockDeviceConfig;
 pub use crate::vstate::kvm::Kvm;
 use crate::vstate::memory::{GuestMemoryMmap, GuestMemoryRegion};
@@ -236,6 +236,10 @@ pub enum VmmError {
     MmioDeviceManager(device_manager::mmio::MmioError),
     /// Error getting the KVM dirty bitmap. {0}
     DirtyBitmap(kvm_ioctls::Error),
+    /// Error computing dirty pages: {0}
+    DirtyPages(String),
+    /// No memory backend is attached to this microVM
+    NoMemBackend,
     /// I8042 error: {0}
     I8042Error(devices::legacy::I8042DeviceError),
     #[cfg(target_arch = "aarch64")]
@@ -466,6 +470,16 @@ impl Vmm {
         self.vm.as_enclave().map(EnclaveVm::config)
     }
 
+    /// Whether guest memory was handed to a memory backend (as a memfd) at boot or restore.
+    /// When set, a `Backend` `PUT /snapshot/create` reports the memfd pages that make up the
+    /// snapshot instead of writing a memory file, and `PUT /snapshot/dirty-pages` is allowed.
+    pub fn mem_backend_attached(&self) -> bool {
+        self.machine_config
+            .mem_backend
+            .as_ref()
+            .is_some_and(|backend| backend.backend_type == MemBackendType::SharedMemfd)
+    }
+
     /// Check if the VMM can be snapshotted
     pub fn can_snapshot(&self, snapshot_type: SnapshotType) -> Result<(), MicrovmStateError> {
         if self.vm.as_kvm().is_none() {
@@ -509,12 +523,15 @@ impl Vmm {
             ));
         }
 
-        if snapshot_type == SnapshotType::Diff && !self.can_create_diff_snapshots {
-            return Err(MicrovmStateError::NotAllowed(
-                "Diff snapshots are not allowed after hot-plugging passthrough or vhost-user \
-                 devices until a Full snapshot is taken"
-                    .into(),
-            ));
+        // A Backend snapshot is a diff the memory backend applies, so it relies on dirty
+        // tracking just as much.
+        if matches!(snapshot_type, SnapshotType::Diff | SnapshotType::Backend)
+            && !self.can_create_diff_snapshots
+        {
+            return Err(MicrovmStateError::NotAllowed(format!(
+                "{snapshot_type:?} snapshots are not allowed after hot-plugging passthrough or \
+                 vhost-user devices until a Full snapshot is taken"
+            )));
         }
 
         Ok(())
@@ -545,6 +562,37 @@ impl Vmm {
         kvm_vm.pause_vcpus()?;
         self.instance_info.state = VmState::Paused;
         Ok(())
+    }
+
+    /// Reports (and consumes) the pages of guest memory dirtied since the last snapshot or the
+    /// last call, for pre-copy by a memory backend. See `PUT /snapshot/dirty-pages`.
+    ///
+    /// Only meaningful with a memory backend attached: without one, nobody but Firecracker can
+    /// turn the dirty bitmaps into bytes, and consuming them here would silently make the next
+    /// Firecracker-written diff snapshot incomplete.
+    pub fn dirty_pages(&mut self) -> Result<SnapshotMemoryLayout, VmmError> {
+        if !self.mem_backend_attached() {
+            return Err(VmmError::NoMemBackend);
+        }
+        // Like a Diff snapshot, this relies on dirty tracking having seen every write.
+        if !self.can_create_diff_snapshots {
+            return Err(VmmError::DirtyPages(
+                "not allowed after hot-plugging passthrough or vhost-user devices until a Full \
+                 snapshot is taken"
+                    .into(),
+            ));
+        }
+        let kvm_vm = self
+            .vm
+            .as_kvm()
+            .ok_or_else(|| VmmError::NotSupportedOnVmType(self.vm.type_name()))?;
+
+        // Devices report the queue pages they wrote only when asked; see `create_snapshot`.
+        self.device_manager.commit_dirty();
+
+        kvm_vm
+            .snapshot_memory_layout()
+            .map_err(|err| VmmError::DirtyPages(err.to_string()))
     }
 
     /// Injects the external graceful-shutdown event into the guest.

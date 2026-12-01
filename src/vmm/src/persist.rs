@@ -13,10 +13,11 @@ use std::sync::{Arc, Mutex};
 use crate::utils::Version;
 use serde::{Deserialize, Serialize};
 use userfaultfd::{FeatureFlags, Uffd, UffdBuilder};
+use vm_memory::GuestMemoryBackend;
 
 #[cfg(target_arch = "aarch64")]
 use crate::arch::aarch64::vcpu::get_manufacturer_id_from_host;
-use crate::builder::{self, BuildMicrovmFromSnapshotError};
+use crate::builder::{self, BuildMicrovmFromSnapshotError, PreparedVm, StartMicrovmError};
 use crate::cpu_config::templates::StaticCpuTemplate;
 #[cfg(target_arch = "x86_64")]
 use crate::cpu_config::x86_64::cpuid::CpuidTrait;
@@ -36,12 +37,18 @@ use crate::snapshot::Snapshot;
 use crate::utils::u64_to_usize;
 use crate::vmm_config::boot_source::BootSourceConfig;
 use crate::vmm_config::instance_info::InstanceInfo;
-use crate::vmm_config::machine_config::{HugePageConfig, MachineConfigError, MachineConfigUpdate};
+use crate::vmm_config::machine_config::{
+    HugePageConfig, MachineConfig, MachineConfigError, MachineConfigUpdate,
+};
 use crate::vmm_config::memory_hotplug::MemoryHotplugConfigError;
-use crate::vmm_config::snapshot::{CreateSnapshotParams, LoadSnapshotParams, MemBackendType};
+use crate::vmm_config::snapshot::{
+    CreateSnapshotParams, LoadSnapshotParams, MemBackendType, SnapshotLoadHugePageConfig,
+    SnapshotMemoryLayout, SnapshotType,
+};
 use crate::vstate::kvm::KvmState;
 use crate::vstate::memory::{
-    self, GuestMemoryState, GuestRegionMmap, GuestRegionType, MemfdBacking, MemoryError,
+    self, GuestMemoryExtension, GuestMemoryRegionState, GuestMemoryState, GuestRegionMmap,
+    GuestRegionType, MemfdBacking, MemoryError,
 };
 use crate::vstate::vcpu::{VcpuSendEventError, VcpuState};
 use crate::vstate::vm::{VmError, VmState};
@@ -139,17 +146,46 @@ pub enum CreateSnapshotError {
     SerializeMicrovmState(#[from] crate::snapshot::SnapshotError),
     /// Cannot perform {0} on the snapshot backing file: {1}
     SnapshotBackingFile(&'static str, io::Error),
+    /// `mem_file_path` is required
+    MissingMemFilePath,
+    /// a `Backend` snapshot requires a memory backend to be attached
+    BackendWithoutMemBackend,
+    /// `mem_file_path` must be absent for a `Backend` snapshot: the backend produces guest memory
+    MemFilePathWithBackendType,
 }
 
 /// Snapshot version
 pub const SNAPSHOT_VERSION: Version = Version::new(13, 0, 0);
 
 /// Creates a Microvm snapshot.
+///
+/// For `Full` and `Diff`, guest memory is written to `params.mem_file_path` through Firecracker's
+/// own mapping (with a backend, reading through the mapping faults in every page the backend has
+/// not populated yet) and `None` is returned, exactly as without a memory backend.
+///
+/// For `Backend` (only valid with a memory backend attached), Firecracker writes no guest memory;
+/// it returns the layout of the pages that changed since the last snapshot or `dirty-pages` call,
+/// which the backend turns into memory itself. `mem_file_path` must be absent. This finalizes the
+/// incremental workflow: it is the last step of the lineage, after which the microVM must not be
+/// resumed until the backend has copied every `pages_to_copy` page out of the memfd.
+///
+/// Either way the dirty tracking state is consumed.
 pub fn create_snapshot(
     vmm: &mut Vmm,
     vm_info: &VmInfo,
     params: &CreateSnapshotParams,
-) -> Result<(), CreateSnapshotError> {
+) -> Result<Option<SnapshotMemoryLayout>, CreateSnapshotError> {
+    // Validate before saving anything, so a rejected request has no side effects.
+    let backend = params.snapshot_type == SnapshotType::Backend;
+    let mem_file_path = match (backend, &params.mem_file_path) {
+        (true, _) if !vmm.mem_backend_attached() => {
+            return Err(CreateSnapshotError::BackendWithoutMemBackend);
+        }
+        (true, Some(_)) => return Err(CreateSnapshotError::MemFilePathWithBackendType),
+        (false, None) => return Err(CreateSnapshotError::MissingMemFilePath),
+        (true, None) => None,
+        (false, Some(path)) => Some(path),
+    };
     vmm.can_snapshot(params.snapshot_type)
         .map_err(CreateSnapshotError::MicrovmState)?;
 
@@ -172,15 +208,21 @@ pub fn create_snapshot(
     // when asked, to keep the data path free of contention on the bitmap.
     vmm.device_manager.commit_dirty();
 
-    kvm_vm.snapshot_memory_to_path(
-        &params.mem_file_path,
-        params.snapshot_type,
-        params.sync_snapshot_files,
-    )?;
-    // The memory file now holds all of the guest memory, so Diff snapshots can build on it
-    vmm.can_create_diff_snapshots = true;
+    let layout = match mem_file_path {
+        Some(mem_file_path) => {
+            kvm_vm.snapshot_memory_to_path(
+                mem_file_path,
+                params.snapshot_type,
+                params.sync_snapshot_files,
+            )?;
+            // The memory file now holds all of the guest memory, so Diff snapshots can build on it
+            vmm.can_create_diff_snapshots = true;
+            None
+        }
+        None => Some(kvm_vm.snapshot_memory_layout()?),
+    };
 
-    Ok(())
+    Ok(layout)
 }
 
 fn snapshot_state_to_file(
@@ -381,6 +423,27 @@ pub enum RestoreFromSnapshotError {
     GuestMemory(#[from] RestoreFromSnapshotGuestMemoryError),
     /// Failed to build microVM from snapshot: {0}
     Build(#[from] BuildMicrovmFromSnapshotError),
+    /// Prepared VM: {0}
+    Prepared(#[from] PreparedVmError),
+}
+
+/// Errors of a load against (or without) a VM set up by `PUT /snapshot/prepare`.
+#[derive(Debug, thiserror::Error, displaydoc::Display)]
+pub enum PreparedVmError {
+    /// mem_backend is required without a prior PUT /snapshot/prepare
+    NoBackend,
+    /// mem_backend, track_dirty_pages and huge_pages are fixed by PUT /snapshot/prepare
+    ParamsFixed,
+    /// the snapshot has {0} vCPUs, the prepared VM {1}
+    VcpuCount(usize, usize),
+    /// the snapshot has {0} MiB of memory, the prepared VM {1} MiB
+    MemSize(u64, usize),
+    /// the snapshot uses {0:?} pages, the prepared VM {1:?}
+    HugePages(HugePageConfig, HugePageConfig),
+    /// the snapshot's KVM capability modifiers differ from the prepared VM's
+    KvmCapabilities,
+    /// the snapshot's memory layout differs from the prepared VM's
+    MemoryLayout,
 }
 /// Sub-Error type for [`restore_from_snapshot`] to contain either [`GuestMemoryFromFileError`] or
 /// [`GuestMemoryFromUffdError`] within [`RestoreFromSnapshotError`].
@@ -395,20 +458,29 @@ pub enum RestoreFromSnapshotGuestMemoryError {
 }
 
 /// Loads a Microvm snapshot producing a 'paused' Microvm.
+///
+/// `prepared` is the VM `PUT /snapshot/prepare` set up, if any: the snapshot is then checked
+/// against it instead of allocating memory and creating a VM here. It is taken only once the
+/// checks pass, so a [`RestoreFromSnapshotError::Prepared`] leaves the process as it was.
 pub fn restore_from_snapshot(
     instance_info: &InstanceInfo,
     event_manager: &mut EventManager,
     seccomp_filters: &BpfThreadMap,
     params: &LoadSnapshotParams,
     vm_resources: &mut VmResources,
+    prepared: &mut Option<PreparedVm>,
 ) -> Result<Arc<Mutex<Vmm>>, RestoreFromSnapshotError> {
+    // The backend guest memory is, or was, set up for.
+    let mem_backend = match (prepared.as_ref(), &params.mem_backend) {
+        (Some(prepared), _) => prepared.mem_backend.clone(),
+        (None, Some(mem_backend)) => mem_backend.clone(),
+        (None, None) => return Err(PreparedVmError::NoBackend.into()),
+    };
     let mut microvm_state = snapshot_state_from_file(&params.snapshot_path)?;
     match &mut microvm_state.device_states.virtio_state {
         VirtioDevicesState::Mmio(devices) => apply_device_overrides(devices, params)?,
         VirtioDevicesState::Pci(pci) => apply_device_overrides(&mut pci.virtio_devices, params)?,
     }
-
-    let track_dirty_pages = params.track_dirty_pages;
 
     let vcpu_count = microvm_state
         .vcpu_states
@@ -416,6 +488,27 @@ pub fn restore_from_snapshot(
         .try_into()
         .map_err(|_| MachineConfigError::InvalidVcpuCount)
         .map_err(BuildMicrovmFromSnapshotError::VmUpdateConfig)?;
+
+    // With a prepared VM, memory size, page size and dirty tracking were fixed by the machine
+    // configuration it was built from; the snapshot has to agree with it.
+    let (track_dirty_pages, huge_pages) = match prepared.as_ref() {
+        Some(prepared) => {
+            check_prepared_vm(
+                prepared,
+                &microvm_state,
+                params,
+                &vm_resources.machine_config,
+            )?;
+            (
+                vm_resources.machine_config.track_dirty_pages,
+                vm_resources.machine_config.huge_pages,
+            )
+        }
+        None => (
+            params.track_dirty_pages,
+            params.huge_pages.resolve(microvm_state.vm_info.huge_pages),
+        ),
+    };
 
     // Due to questionable past API design decisions whether the restored VM
     // uses PCI is decided by the snapshot and not by the --enable-pci flag of
@@ -440,7 +533,7 @@ pub fn restore_from_snapshot(
             smt: Some(microvm_state.vm_info.smt),
             cpu_template: Some(microvm_state.vm_info.cpu_template),
             track_dirty_pages: Some(track_dirty_pages),
-            huge_pages: Some(params.huge_pages.resolve(microvm_state.vm_info.huge_pages)),
+            huge_pages: Some(huge_pages),
             pcie_hotplug_ports: Some(microvm_state.vm_info.pcie_hotplug_ports),
             mem_backend: Some(None),
             #[cfg(feature = "gdb")]
@@ -450,59 +543,136 @@ pub fn restore_from_snapshot(
     // Report the backend this restore uses in the machine configuration, whatever its type.
     // It is set here and not through the update above, which only accepts what
     // `PUT /machine-config` does: a `SharedMemfd` backend to share memory with at boot.
-    vm_resources.machine_config.mem_backend = Some(params.mem_backend.clone());
+    vm_resources.machine_config.mem_backend = Some(mem_backend.clone());
 
     // Some sanity checks before building the microvm.
     snapshot_state_sanity_check(&microvm_state)?;
 
-    let mem_backend_path = &params.mem_backend.backend_path;
-    let mem_state = &microvm_state.vm_state.memory;
-
-    let (guest_memory, uffd) = match params.mem_backend.backend_type {
-        MemBackendType::File => {
-            if vm_resources.machine_config.huge_pages.is_hugetlbfs() {
-                return Err(RestoreFromSnapshotGuestMemoryError::File(
-                    GuestMemoryFromFileError::HugetlbfsSnapshot,
-                )
-                .into());
-            }
-            (
-                guest_memory_from_file(
+    let prepared = match prepared.take() {
+        Some(prepared) => {
+            apply_plug_state(&prepared, &microvm_state.vm_state.memory)
+                .map_err(StartMicrovmError::KvmVm)
+                .map_err(BuildMicrovmFromSnapshotError::CreateMicrovmAndVcpus)?;
+            prepared
+        }
+        None => {
+            let mem_backend_path = &mem_backend.backend_path;
+            let mem_state = &microvm_state.vm_state.memory;
+            let (guest_memory, uffd) = match mem_backend.backend_type {
+                MemBackendType::File => {
+                    if huge_pages.is_hugetlbfs() {
+                        return Err(RestoreFromSnapshotGuestMemoryError::File(
+                            GuestMemoryFromFileError::HugetlbfsSnapshot,
+                        )
+                        .into());
+                    }
+                    (
+                        guest_memory_from_file(
+                            mem_backend_path,
+                            mem_state,
+                            track_dirty_pages,
+                            huge_pages,
+                        )
+                        .map_err(RestoreFromSnapshotGuestMemoryError::File)?,
+                        None,
+                    )
+                }
+                MemBackendType::Uffd => guest_memory_from_uffd(
                     mem_backend_path,
                     mem_state,
                     track_dirty_pages,
-                    vm_resources.machine_config.huge_pages,
+                    huge_pages,
                 )
-                .map_err(RestoreFromSnapshotGuestMemoryError::File)?,
-                None,
-            )
+                .map_err(RestoreFromSnapshotGuestMemoryError::Uffd)?,
+                MemBackendType::SharedMemfd => guest_memory_from_shared_memfd(
+                    mem_backend_path,
+                    mem_state,
+                    track_dirty_pages,
+                    huge_pages,
+                )
+                .map_err(RestoreFromSnapshotGuestMemoryError::SharedMemfd)?,
+            };
+            builder::prepare_vm_from_snapshot(&microvm_state, guest_memory, uffd, &mem_backend)
+                .map_err(BuildMicrovmFromSnapshotError::CreateMicrovmAndVcpus)?
         }
-        MemBackendType::Uffd => guest_memory_from_uffd(
-            mem_backend_path,
-            mem_state,
-            track_dirty_pages,
-            vm_resources.machine_config.huge_pages,
-        )
-        .map_err(RestoreFromSnapshotGuestMemoryError::Uffd)?,
-        MemBackendType::SharedMemfd => guest_memory_from_shared_memfd(
-            mem_backend_path,
-            mem_state,
-            track_dirty_pages,
-            vm_resources.machine_config.huge_pages,
-        )
-        .map_err(RestoreFromSnapshotGuestMemoryError::SharedMemfd)?,
     };
     builder::build_microvm_from_snapshot(
         instance_info,
         event_manager,
         microvm_state,
-        guest_memory,
-        uffd,
+        prepared,
         seccomp_filters,
         vm_resources,
         params.clock_realtime,
     )
     .map_err(RestoreFromSnapshotError::Build)
+}
+
+/// Checks that `microvm_state` describes the microVM `prepared` was set up for, and that `params`
+/// does not try to change what the preparation fixed.
+fn check_prepared_vm(
+    prepared: &PreparedVm,
+    microvm_state: &MicrovmState,
+    params: &LoadSnapshotParams,
+    machine_config: &MachineConfig,
+) -> Result<(), PreparedVmError> {
+    if params.mem_backend.is_some()
+        || params.track_dirty_pages
+        || params.huge_pages != SnapshotLoadHugePageConfig::Snapshot
+    {
+        return Err(PreparedVmError::ParamsFixed);
+    }
+    let vcpus = microvm_state.vcpu_states.len();
+    let prepared_vcpus = prepared.vm.vcpus_handles().len();
+    if vcpus != prepared_vcpus {
+        return Err(PreparedVmError::VcpuCount(vcpus, prepared_vcpus));
+    }
+    let mem_size_mib = microvm_state.vm_info.mem_size_mib;
+    if mem_size_mib != machine_config.mem_size_mib as u64 {
+        return Err(PreparedVmError::MemSize(
+            mem_size_mib,
+            machine_config.mem_size_mib,
+        ));
+    }
+    if microvm_state.vm_info.huge_pages != machine_config.huge_pages {
+        return Err(PreparedVmError::HugePages(
+            microvm_state.vm_info.huge_pages,
+            machine_config.huge_pages,
+        ));
+    }
+    if microvm_state.kvm_state.kvm_cap_modifiers != prepared.vm.kvm().kvm_cap_modifiers {
+        return Err(PreparedVmError::KvmCapabilities);
+    }
+    // Same regions, same slots; the plug state is the snapshot's to set.
+    let layout = prepared.vm.guest_memory().describe();
+    let same = |a: &GuestMemoryRegionState, b: &GuestMemoryRegionState| {
+        a.base_address == b.base_address
+            && a.size == b.size
+            && a.region_type == b.region_type
+            && a.plugged.len() == b.plugged.len()
+    };
+    let regions = &microvm_state.vm_state.memory.regions;
+    if regions.len() != layout.regions.len()
+        || !regions.iter().zip(&layout.regions).all(|(a, b)| same(a, b))
+    {
+        return Err(PreparedVmError::MemoryLayout);
+    }
+    Ok(())
+}
+
+/// Plugs and unplugs the slots of the prepared VM's hotpluggable regions as the snapshot has them
+/// (DRAM has a single slot, always plugged, which `snapshot_state_sanity_check` verified).
+fn apply_plug_state(prepared: &PreparedVm, mem_state: &GuestMemoryState) -> Result<(), VmError> {
+    for (region, state) in prepared.vm.guest_memory().iter().zip(&mem_state.regions) {
+        if region.region_type != GuestRegionType::Hotpluggable {
+            continue;
+        }
+        for (index, &plugged) in state.plugged.iter().enumerate() {
+            let slot = region.slot_from + u32::try_from(index).expect("slot count fits u32");
+            region.update_slot(&prepared.vm, &region.mem_slot(slot), plugged)?;
+        }
+    }
+    Ok(())
 }
 
 /// Points the saved state of each device named in `params` at its new host resource, so that the
@@ -635,7 +805,7 @@ fn guest_memory_from_uffd(
     huge_pages: HugePageConfig,
 ) -> Result<(Vec<GuestRegionMmap>, Option<Uffd>), GuestMemoryFromUffdError> {
     let guest_memory = memory::anonymous(&mem_state.regions(), track_dirty_pages, huge_pages)?;
-    let uffd = register_uffd(&guest_memory)?;
+    let uffd = register_uffd(guest_memory.iter())?;
     Handshake::new(guest_memory.iter(), huge_pages).send(mem_uds_path, &[uffd.as_raw_fd()])?;
     Ok((guest_memory, Some(uffd)))
 }
@@ -655,7 +825,7 @@ fn guest_memory_from_shared_memfd(
         .ok_or(MemoryError::OffsetTooLarge)?;
     let mut backing = MemfdBacking::new(total_size, huge_pages)?;
     let guest_memory = backing.allocate(&regions, track_dirty_pages, huge_pages)?;
-    let uffd = register_uffd(&guest_memory)?;
+    let uffd = register_uffd(guest_memory.iter())?;
     // The uffd comes first and the memfd last; this order is part of the API.
     Handshake::new(guest_memory.iter(), huge_pages)
         .send(mem_uds_path, &[uffd.as_raw_fd(), backing.file.as_raw_fd()])?;
@@ -663,7 +833,9 @@ fn guest_memory_from_shared_memfd(
 }
 
 /// Creates a userfaultfd and registers every region of `guest_memory` with it.
-fn register_uffd(guest_memory: &[GuestRegionMmap]) -> Result<Uffd, GuestMemoryFromUffdError> {
+pub(crate) fn register_uffd<'a>(
+    guest_memory: impl Iterator<Item = &'a GuestRegionMmap>,
+) -> Result<Uffd, GuestMemoryFromUffdError> {
     let mut uffd_builder = UffdBuilder::new();
 
     // We only make use of this if balloon devices are present, but we can enable it unconditionally
@@ -846,10 +1018,10 @@ mod tests {
     fn default_load_snapshot_params() -> LoadSnapshotParams {
         LoadSnapshotParams {
             snapshot_path: PathBuf::new(),
-            mem_backend: MemBackendConfig {
+            mem_backend: Some(MemBackendConfig {
                 backend_path: PathBuf::new(),
                 backend_type: MemBackendType::File,
-            },
+            }),
             track_dirty_pages: false,
             resume_vm: false,
             network_overrides: vec![],
@@ -1020,6 +1192,76 @@ mod tests {
     }
 
     #[test]
+    fn test_create_snapshot_params_validation() {
+        // Rejected requests must fail before anything is saved: the vmstate path is unwritable
+        // so that a request that got past validation would fail differently.
+        let mut vmm = default_vmm();
+        vmm.instance_info.state = crate::vmm_config::instance_info::VmState::Paused;
+        let vm_info = VmInfo::from(&vmm);
+        let snapshot_path = PathBuf::from("/proc/nonexistent/vmstate");
+        let params = |snapshot_type, mem_file_path| CreateSnapshotParams {
+            snapshot_type,
+            snapshot_path: snapshot_path.clone(),
+            mem_file_path,
+            sync_snapshot_files: false,
+            pause: false,
+        };
+        let mem = Some(PathBuf::from("/proc/nonexistent/mem"));
+        let shared_memfd = Some(MemBackendConfig {
+            backend_path: PathBuf::new(),
+            backend_type: MemBackendType::SharedMemfd,
+        });
+
+        // `Full` and `Diff` require `mem_file_path`, backend attached or not: unchanged from main.
+        assert!(!vmm.mem_backend_attached());
+        for backend in [None, shared_memfd.clone()] {
+            vmm.machine_config.mem_backend = backend;
+            for snapshot_type in [SnapshotType::Full, SnapshotType::Diff] {
+                assert!(matches!(
+                    create_snapshot(&mut vmm, &vm_info, &params(snapshot_type, None)),
+                    Err(CreateSnapshotError::MissingMemFilePath)
+                ));
+                // A request with a path gets past validation and fails on the unwritable path.
+                assert!(matches!(
+                    create_snapshot(&mut vmm, &vm_info, &params(snapshot_type, mem.clone())),
+                    Err(CreateSnapshotError::SnapshotBackingFile(..))
+                ));
+            }
+        }
+
+        // `Backend` requires a memory backend; without one it is rejected. A backend that only
+        // serves page faults does not count.
+        for backend_type in [None, Some(MemBackendType::Uffd), Some(MemBackendType::File)] {
+            vmm.machine_config.mem_backend = backend_type.map(|backend_type| MemBackendConfig {
+                backend_path: PathBuf::new(),
+                backend_type,
+            });
+            assert!(matches!(
+                create_snapshot(&mut vmm, &vm_info, &params(SnapshotType::Backend, None)),
+                Err(CreateSnapshotError::BackendWithoutMemBackend)
+            ));
+        }
+        // With a backend, `mem_file_path` must be absent...
+        vmm.machine_config.mem_backend = shared_memfd;
+        assert!(matches!(
+            create_snapshot(&mut vmm, &vm_info, &params(SnapshotType::Backend, mem)),
+            Err(CreateSnapshotError::MemFilePathWithBackendType)
+        ));
+        // ...and a valid request gets past validation, failing on the unwritable vmstate path.
+        assert!(matches!(
+            create_snapshot(&mut vmm, &vm_info, &params(SnapshotType::Backend, None)),
+            Err(CreateSnapshotError::SnapshotBackingFile(..))
+        ));
+        // Like a Diff snapshot, it is refused once a device wrote guest memory untracked.
+        vmm.can_create_diff_snapshots = false;
+        assert!(matches!(
+            create_snapshot(&mut vmm, &vm_info, &params(SnapshotType::Backend, None)),
+            Err(CreateSnapshotError::MicrovmState(MicrovmStateError::NotAllowed(msg)))
+                if msg.starts_with("Backend snapshots are not allowed")
+        ));
+    }
+
+    #[test]
     fn test_diff_snapshot_after_untracked_device() {
         let mut vmm = default_vmm();
         vmm.instance_info.state = crate::vmm_config::instance_info::VmState::Paused;
@@ -1029,8 +1271,9 @@ mod tests {
         let mut params = CreateSnapshotParams {
             snapshot_type: SnapshotType::Diff,
             snapshot_path: snapshot_file.as_path().to_path_buf(),
-            mem_file_path: mem_file.as_path().to_path_buf(),
+            mem_file_path: Some(mem_file.as_path().to_path_buf()),
             sync_snapshot_files: false,
+            pause: false,
         };
         let diff_rejected = |vmm: &mut Vmm, params: &CreateSnapshotParams| {
             matches!(
@@ -1046,10 +1289,10 @@ mod tests {
 
         // A failed Full snapshot does not count
         params.snapshot_type = SnapshotType::Full;
-        params.mem_file_path = "/nonexistent/mem".into();
+        params.mem_file_path = Some("/nonexistent/mem".into());
         create_snapshot(&mut vmm, &vm_info, &params).unwrap_err();
         params.snapshot_type = SnapshotType::Diff;
-        params.mem_file_path = mem_file.as_path().to_path_buf();
+        params.mem_file_path = Some(mem_file.as_path().to_path_buf());
         assert!(diff_rejected(&mut vmm, &params));
 
         params.snapshot_type = SnapshotType::Full;
