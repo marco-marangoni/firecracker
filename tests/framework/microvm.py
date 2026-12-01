@@ -232,6 +232,11 @@ class Microvm:
         self.initrd_file = None
         self.boot_args = None
         self.uffd_handler = None
+        # The `memory` object of the last `PUT /snapshot/create` (Backend) /
+        # `PUT /snapshot/dirty-pages` response, when a memory backend is attached,
+        # and the backend's `Done` reply to the copy the framework asked for.
+        self.last_snapshot_memory = None
+        self.last_backend_copy = None
 
         self.fc_binary_path = Path(fc_binary_path)
         assert fc_binary_path.exists()
@@ -1047,23 +1052,52 @@ class Microvm:
             # against itself - but it is the only boot signal enclaves have.
             self.time_to_ssh_up_us = int((time.perf_counter() - started_at) * 1_000_000)
 
+    @property
+    def mem_backend(self):
+        """The memory backend process this microVM shares its guest memory with, if any.
+
+        This is the UFFD handler started with a control socket, either for a boot
+        (`machine-config.mem_backend`) or for a restore with
+        `backend_type: SharedMemfd`.
+        """
+        if self.uffd_handler is not None and self.uffd_handler.control_socket_path:
+            return self.uffd_handler
+        return None
+
     def spawn_mem_backend(self, handler_name: str = "on_demand") -> dict:
         """Start an example UFFD handler as a memory backend for a boot.
 
         Returns the `mem_backend` object to pass to `PUT /machine-config`. The
         handler receives only the guest memory memfd during boot (there are no
-        page faults to serve) and holds on to it.
+        page faults to serve), keeps it, and copies snapshot pages out of it
+        when asked through `make_snapshot`.
         """
         assert self.uffd_handler is None
         self.uffd_handler = spawn_pf_handler(
             self,
             uffd_handler(handler_name, binary_dir=self.fc_binary_path.parent),
             None,
+            mem_backend=True,
         )
         return {
             "backend_type": "SharedMemfd",
             "backend_path": str(self.uffd_handler.socket_path),
         }
+
+    def dirty_pages(self, *, copy_to: str = None) -> dict:
+        """`PUT /snapshot/dirty-pages`: fetch (and consume) the pages dirtied since the
+        last snapshot or the last call, for a pre-copy pass. Requires a memory backend.
+
+        With `copy_to`, also asks the backend to apply them to that file
+        (chroot-relative path), as an orchestrator would.
+        """
+        memory = self.api.snapshot_dirty_pages.put().json()["memory"]
+        self.last_snapshot_memory = memory
+        if copy_to is not None:
+            self.last_backend_copy = self.mem_backend.copy(
+                memory, str(Path("/") / copy_to)
+            )
+        return memory
 
     def pause(self):
         """Pauses the microVM"""
@@ -1095,12 +1129,32 @@ class Microvm:
         # Notify monitor that snapshot is being created
         if self.memory_monitor:
             self.memory_monitor.set_threshold_for_snapshot()
-        self.api.snapshot_create.put(
-            mem_file_path=str(mem_path),
-            snapshot_path=str(vmstate_path),
-            snapshot_type=snapshot_type.api_type,
-            sync_snapshot_files=sync_snapshot_files,
-        )
+        if self.mem_backend is None or snapshot_type == SnapshotType.FULL:
+            # Full snapshots are always written by Firecracker itself, memory backend
+            # or not (with one, through its mapping: the backend serves whatever it
+            # has not populated yet). `snapshot/create` behaves exactly as upstream.
+            self.api.snapshot_create.put(
+                mem_file_path=str(mem_path),
+                snapshot_path=str(vmstate_path),
+                snapshot_type=snapshot_type.api_type,
+                sync_snapshot_files=sync_snapshot_files,
+            )
+        else:
+            # A diff with a memory backend attached: `snapshot/create` with the `Backend`
+            # type. Firecracker does not write guest memory; it writes the microVM state and
+            # tells us which pages of the shared memfd make up the snapshot, and we (the
+            # orchestrator) have the backend copy them to the memory file. The VM stays paused,
+            # so the copy can happen at any time before the resume.
+            response = self.api.snapshot_create.put(
+                snapshot_path=str(vmstate_path),
+                snapshot_type="Backend",
+                sync_snapshot_files=sync_snapshot_files,
+            )
+            memory = response.json()["memory"]
+            self.last_snapshot_memory = memory
+            self.last_backend_copy = self.mem_backend.copy(
+                memory, str(Path("/") / mem_path)
+            )
         root = Path(self.chroot())
         return Snapshot(
             vmstate=root / vmstate_path,
@@ -1115,6 +1169,7 @@ class Microvm:
                 "rootfs_file": str(self.rootfs_file) if self.rootfs_file else None,
                 "vcpus_count": self.vcpus_count,
                 "pci_enabled": self.pci_enabled,
+                "mem_size_mib": self.mem_size_bytes // 2**20,
             },
         )
 
@@ -1143,6 +1198,9 @@ class Microvm:
         huge_pages: Optional[HugePagesConfig] = None,
         uffd_handler_name: str = None,
         mem_backend: bool = False,
+        track_dirty_pages: bool = None,
+        prepare: bool = False,
+        memory_hotplug: dict = None,
     ):
         """Restore a snapshot
 
@@ -1150,10 +1208,21 @@ class Microvm:
         the host paths of the files that back them instead of the files recorded
         in the snapshot.
 
+        `track_dirty_pages` overrides the default of enabling dirty page tracking
+        only when restoring a diff snapshot.
+
         With `uffd_handler_name`, guest memory is populated by that example
         handler through UFFD. With `mem_backend` as well, the restore uses
-        `backend_type: SharedMemfd`: the handler additionally receives the
-        guest memory memfd.
+        `backend_type: SharedMemfd`: the handler is started as a memory backend,
+        additionally receives the guest memory memfd and can produce snapshots
+        from it.
+
+        With `prepare`, the machine configuration is set from the snapshot's
+        metadata (and `memory_hotplug`, the `PUT /memory-hotplug` body, if the
+        snapshot has a hotpluggable region) and `PUT /snapshot/prepare` sets up
+        guest memory and the KVM VM before `PUT /snapshot/load`, which then
+        names only the snapshot. (With the `File` backend the memory file is
+        complete here already; a real orchestrator would fill it in between.)
         """
         self.backend.require_restore_support()
 
@@ -1167,6 +1236,7 @@ class Microvm:
                 self,
                 uffd_handler(uffd_handler_name, binary_dir=self.fc_binary_path.parent),
                 jailed_snapshot,
+                mem_backend=mem_backend,
             )
 
         jailed_mem = Path("/") / jailed_snapshot.mem.name
@@ -1247,13 +1317,32 @@ class Microvm:
         if huge_pages is not None:
             optional_kwargs["huge_pages"] = huge_pages
 
-        self.api.snapshot_load.put(
-            mem_backend=mem_backend_config,
-            snapshot_path=str(jailed_vmstate),
-            enable_diff_snapshots=jailed_snapshot.snapshot_type.needs_dirty_page_tracking,
-            resume_vm=resume,
-            **optional_kwargs,
-        )
+        if track_dirty_pages is None:
+            track_dirty_pages = jailed_snapshot.snapshot_type.needs_dirty_page_tracking
+        if prepare:
+            self.api.machine_config.put(
+                vcpu_count=jailed_snapshot.meta["vcpus_count"],
+                mem_size_mib=jailed_snapshot.meta["mem_size_mib"],
+                huge_pages=huge_pages or HugePagesConfig.NONE,
+                track_dirty_pages=track_dirty_pages,
+            )
+            if memory_hotplug is not None:
+                self.api.memory_hotplug.put(**memory_hotplug)
+            self.api.snapshot_prepare.put(mem_backend=mem_backend_config)
+            optional_kwargs.pop("huge_pages", None)
+            self.api.snapshot_load.put(
+                snapshot_path=str(jailed_vmstate),
+                resume_vm=resume,
+                **optional_kwargs,
+            )
+        else:
+            self.api.snapshot_load.put(
+                mem_backend=mem_backend_config,
+                snapshot_path=str(jailed_vmstate),
+                enable_diff_snapshots=track_dirty_pages,
+                resume_vm=resume,
+                **optional_kwargs,
+            )
 
         if huge_pages is not None:
             self.huge_pages = huge_pages
@@ -1467,6 +1556,8 @@ class MicroVMFactory:
         uffd_handler_name=None,
         clock_realtime=False,
         mem_backend=False,
+        track_dirty_pages=None,
+        resume=True,
     ):
         """Build a microvm from a snapshot
 
@@ -1477,10 +1568,11 @@ class MicroVMFactory:
         vm.spawn()
         vm.restore_from_snapshot(
             snapshot,
-            resume=True,
+            resume=resume,
             uffd_handler_name=uffd_handler_name,
             clock_realtime=clock_realtime,
             mem_backend=mem_backend,
+            track_dirty_pages=track_dirty_pages,
         )
         return vm
 
